@@ -61,12 +61,19 @@ func New(ctx context.Context, cfg *config.Config, tel *telemetry.Telemetry, logg
 			StaleTripsRowsRead:       tel.StaleTripsRowsReadCounter,
 			PositionRequests:         tel.PositionRequestsCounter,
 			PositionRequestsDuration: tel.PositionRequestsDuration,
-			QueueSize:                tel.PositionRequestsQueueSize,
-			WorkersActive:            tel.PositionRequestsWorkersActive,
 		}
 	}
 
 	positionsPool := positions.NewPool(repo, pushClient, poolCfg, poolMetrics, logger, nil)
+	if tel != nil {
+		if err := tel.RegisterPositionPoolMetrics(
+			func() int64 { return int64(positionsPool.Queue().Size()) },
+			positionsPool.ActiveWorkers,
+		); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("register pool gauges: %w", err)
+		}
+	}
 
 	// 3 Сценарии (Use Cases)
 	ucCreate := createUC.New(repo, txManager)

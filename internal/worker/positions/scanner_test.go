@@ -73,13 +73,11 @@ func TestScanner_Batching(t *testing.T) {
 	staleChecks, _ := meter.Int64Counter("tripgo.stale_checks")
 	rowsRead, _ := meter.Int64Counter("tripgo.stale_trips.rows_read")
 	posRequests, _ := meter.Int64Counter("tripgo.position_requests")
-	queueSize, _ := meter.Int64UpDownCounter("tripgo.position_requests.queue.size")
 
 	metrics := positions.ScannerMetrics{
-		StaleChecks:             staleChecks,
-		StaleTripsRowsRead:      rowsRead,
-		PositionRequests:        posRequests,
-		PositionRequestsQueueSz: queueSize,
+		StaleChecks:        staleChecks,
+		StaleTripsRowsRead: rowsRead,
+		PositionRequests:   posRequests,
 	}
 
 	cfg := positions.ScannerConfig{

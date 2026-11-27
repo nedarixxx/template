@@ -174,6 +174,30 @@ func TestHandler_Handle(t *testing.T) {
 		}
 	})
 
+	t.Run("wrong-case duplicate field Latitude returns 400 invalid_request", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		mockUC := NewMockuseCase(ctrl)
+		h := createHandler.New(mockUC)
+		body := []byte(`{"coordinates":{"latitude":10,"Latitude":20,"longitude":37.61},"recorded_at":"2026-08-24T12:00:05Z"}`)
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/trips/"+tripID.String()+"/positions", bytes.NewReader(body))
+		rec := httptest.NewRecorder()
+
+		h.Handle(rec, req, tripID)
+
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected status 400 for wrong-case Latitude field, got %d", rec.Code)
+		}
+		var errResp api.Problem
+		if err := json.NewDecoder(rec.Body).Decode(&errResp); err != nil {
+			t.Fatalf("failed to decode error response: %v", err)
+		}
+		if errResp.Code != "invalid_request" {
+			t.Fatalf("expected code invalid_request, got %s", errResp.Code)
+		}
+	})
+
 	t.Run("trailing token returns 400", func(t *testing.T) {
 		h := createHandler.New(nil)
 		body := []byte(`{"coordinates":{"latitude":55.75,"longitude":37.61},"recorded_at":"2026-08-24T12:00:05Z"}{}`)

@@ -147,4 +147,21 @@ func TestHandler_Handle(t *testing.T) {
 			t.Fatalf("expected status 500, got %d", rec.Code)
 		}
 	})
+
+	t.Run("wrong-case field Latitude returns 400 invalid_request", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		mockUC := NewMockuseCase(ctrl)
+		h := createHandler.New(mockUC)
+		body := []byte(`{"user_id":"` + userID.String() + `","driver_id":"` + driverID.String() + `","start_point":{"latitude":10,"Latitude":20,"longitude":37.61},"end_point":{"latitude":55.76,"longitude":37.62},"price":500}`)
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/trips", bytes.NewReader(body))
+		rec := httptest.NewRecorder()
+
+		h.Handle(rec, req, api.CreateTripParams{})
+
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected status 400 for wrong-case Latitude field, got %d", rec.Code)
+		}
+	})
 }

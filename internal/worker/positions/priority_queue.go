@@ -15,6 +15,7 @@ type Task struct {
 	DriverID    uuid.UUID
 	StaleAt     time.Time
 	SpanContext trace.SpanContext
+	id          uint64
 }
 
 type PushResult int
@@ -82,6 +83,7 @@ type PriorityQueue struct {
 	notify   chan struct{}
 	closedCh chan struct{}
 	closed   bool
+	nextID   uint64
 }
 
 func NewPriorityQueue(capacity int) *PriorityQueue {
@@ -109,6 +111,8 @@ func (q *PriorityQueue) Push(task Task) (PushResult, *Task) {
 		return ResultDuplicate, nil
 	}
 
+	q.nextID++
+	task.id = q.nextID
 	newItem := &queueItem{task: task}
 
 	if len(q.items) < q.capacity {
@@ -194,10 +198,20 @@ func (q *PriorityQueue) IsActive(tripID uuid.UUID) bool {
 	return exists
 }
 
-func (q *PriorityQueue) MarkDone(tripID uuid.UUID) {
+func (q *PriorityQueue) IsTaskActive(task Task) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	delete(q.inQueue, tripID)
+	cur, exists := q.inQueue[task.TripID]
+	return exists && cur.task.id == task.id
+}
+
+func (q *PriorityQueue) MarkDone(task Task) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	cur, exists := q.inQueue[task.TripID]
+	if exists && cur.task.id == task.id {
+		delete(q.inQueue, task.TripID)
+	}
 }
 
 func (q *PriorityQueue) CloseInput() {

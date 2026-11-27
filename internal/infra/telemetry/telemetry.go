@@ -22,19 +22,19 @@ import (
 )
 
 type Telemetry struct {
+	meter metric.Meter
+
 	TripsCreatedCounter   metric.Int64Counter
 	TripsCompletedCounter metric.Int64Counter
 
 	HTTPRequestDuration metric.Float64Histogram
 	HTTPActiveRequests  metric.Int64UpDownCounter
 
-	PositionsSavedCounter         metric.Int64Counter
-	StaleChecksCounter            metric.Int64Counter
-	StaleTripsRowsReadCounter     metric.Int64Counter
-	PositionRequestsQueueSize     metric.Int64UpDownCounter
-	PositionRequestsWorkersActive metric.Int64UpDownCounter
-	PositionRequestsCounter       metric.Int64Counter
-	PositionRequestsDuration      metric.Float64Histogram
+	PositionsSavedCounter     metric.Int64Counter
+	StaleChecksCounter        metric.Int64Counter
+	StaleTripsRowsReadCounter metric.Int64Counter
+	PositionRequestsCounter   metric.Int64Counter
+	PositionRequestsDuration  metric.Float64Histogram
 }
 
 func Init(ctx context.Context, serviceName string) (*Telemetry, func(context.Context) error, error) {
@@ -166,16 +166,6 @@ func Init(ctx context.Context, serviceName string) (*Telemetry, func(context.Con
 		metric.WithUnit("{rows}"),
 	)
 
-	queueSize, _ := meter.Int64UpDownCounter("tripgo.position_requests.queue.size",
-		metric.WithDescription("Current number of tasks in the queue"),
-		metric.WithUnit("{tasks}"),
-	)
-
-	workersActive, _ := meter.Int64UpDownCounter("tripgo.position_requests.workers.active",
-		metric.WithDescription("Current number of active workers"),
-		metric.WithUnit("{workers}"),
-	)
-
 	posRequests, _ := meter.Int64Counter("tripgo.position_requests",
 		metric.WithDescription("Result of position requests"),
 		metric.WithUnit("{requests}"),
@@ -193,16 +183,55 @@ func Init(ctx context.Context, serviceName string) (*Telemetry, func(context.Con
 	}
 
 	return &Telemetry{
-		TripsCreatedCounter:           tripsCreated,
-		TripsCompletedCounter:         tripsCompleted,
-		HTTPRequestDuration:           httpDuration,
-		HTTPActiveRequests:            activeRequests,
-		PositionsSavedCounter:         positionsSaved,
-		StaleChecksCounter:            staleChecks,
-		StaleTripsRowsReadCounter:     rowsRead,
-		PositionRequestsQueueSize:     queueSize,
-		PositionRequestsWorkersActive: workersActive,
-		PositionRequestsCounter:       posRequests,
-		PositionRequestsDuration:      posReqDuration,
+		meter:                     meter,
+		TripsCreatedCounter:       tripsCreated,
+		TripsCompletedCounter:     tripsCompleted,
+		HTTPRequestDuration:       httpDuration,
+		HTTPActiveRequests:        activeRequests,
+		PositionsSavedCounter:     positionsSaved,
+		StaleChecksCounter:        staleChecks,
+		StaleTripsRowsReadCounter: rowsRead,
+		PositionRequestsCounter:   posRequests,
+		PositionRequestsDuration:  posReqDuration,
 	}, shutdown, nil
+}
+
+func RegisterPositionPoolGauges(meter metric.Meter, queueSize, workersActive func() int64) (metric.Registration, error) {
+	if meter == nil {
+		return nil, nil
+	}
+
+	qGauge, err := meter.Int64ObservableGauge("tripgo.position_requests.queue.size",
+		metric.WithDescription("Current number of tasks in the queue"),
+		metric.WithUnit("{tasks}"),
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	wGauge, err := meter.Int64ObservableGauge("tripgo.position_requests.workers.active",
+		metric.WithDescription("Current number of active workers"),
+		metric.WithUnit("{workers}"),
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	return meter.RegisterCallback(func(_ context.Context, o metric.Observer) error {
+		if queueSize != nil {
+			o.ObserveInt64(qGauge, queueSize())
+		}
+		if workersActive != nil {
+			o.ObserveInt64(wGauge, workersActive())
+		}
+		return nil
+	}, qGauge, wGauge)
+}
+
+func (t *Telemetry) RegisterPositionPoolMetrics(queueSize, workersActive func() int64) error {
+	if t == nil || t.meter == nil {
+		return nil
+	}
+	_, err := RegisterPositionPoolGauges(t.meter, queueSize, workersActive)
+	return err
 }

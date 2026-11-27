@@ -2,7 +2,6 @@ package create
 
 import (
 	"encoding/json"
-	"io"
 	"math"
 	"net/http"
 	"time"
@@ -13,6 +12,7 @@ import (
 	"github.com/nedarixxx/template/api"
 	domaintrip "github.com/nedarixxx/template/internal/domain/trip"
 	"github.com/nedarixxx/template/internal/http/domainerror"
+	"github.com/nedarixxx/template/internal/http/strictjson"
 	"github.com/nedarixxx/template/internal/model"
 	usecasecreate "github.com/nedarixxx/template/internal/usecase/trip/position/create"
 )
@@ -84,15 +84,8 @@ func (h *Handler) Handle(w http.ResponseWriter, r *http.Request, tripID api.Trip
 		return
 	}
 
-	dec := json.NewDecoder(r.Body)
-	dec.DisallowUnknownFields()
-
 	var req createPositionRequest
-	if err := dec.Decode(&req); err != nil {
-		domainerror.Write(w, r, domainerror.ErrInvalidRequest)
-		return
-	}
-	if dec.Decode(&struct{}{}) != io.EOF {
+	if err := strictjson.Decode(r.Body, &req); err != nil {
 		domainerror.Write(w, r, domainerror.ErrInvalidRequest)
 		return
 	}

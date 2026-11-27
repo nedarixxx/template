@@ -15,10 +15,9 @@ import (
 )
 
 type ScannerMetrics struct {
-	StaleChecks             metric.Int64Counter
-	StaleTripsRowsRead      metric.Int64Counter
-	PositionRequests        metric.Int64Counter
-	PositionRequestsQueueSz metric.Int64UpDownCounter
+	StaleChecks        metric.Int64Counter
+	StaleTripsRowsRead metric.Int64Counter
+	PositionRequests   metric.Int64Counter
 }
 
 type ScannerConfig struct {
@@ -120,9 +119,6 @@ func (s *Scanner) ScanOnce(ctx context.Context) {
 			case ResultQueued:
 				if s.metrics.StaleChecks != nil {
 					s.metrics.StaleChecks.Add(ctx, 1, metric.WithAttributes(attribute.String("result", "queued")))
-				}
-				if s.metrics.PositionRequestsQueueSz != nil {
-					s.metrics.PositionRequestsQueueSz.Add(ctx, 1)
 				}
 			case ResultDuplicate:
 				if s.metrics.StaleChecks != nil {

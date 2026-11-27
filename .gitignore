@@ -15,4 +15,4 @@ trip.json
 
 # Binaries
 bin/
-trip-service
+/trip-service

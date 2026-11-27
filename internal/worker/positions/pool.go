@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -28,21 +29,20 @@ type PoolMetrics struct {
 	StaleTripsRowsRead       metric.Int64Counter
 	PositionRequests         metric.Int64Counter
 	PositionRequestsDuration metric.Float64Histogram
-	QueueSize                metric.Int64UpDownCounter
-	WorkersActive            metric.Int64UpDownCounter
 }
 
 type Pool struct {
-	cfg       PoolConfig
-	metrics   PoolMetrics
-	gateway   pushGateway
-	queue     *PriorityQueue
-	scanner   *Scanner
-	logger    *slog.Logger
-	tracer    trace.Tracer
-	ticker    Ticker
-	scannerWg sync.WaitGroup
-	workersWg sync.WaitGroup
+	cfg           PoolConfig
+	metrics       PoolMetrics
+	gateway       pushGateway
+	queue         *PriorityQueue
+	scanner       *Scanner
+	logger        *slog.Logger
+	tracer        trace.Tracer
+	ticker        Ticker
+	scannerWg     sync.WaitGroup
+	workersWg     sync.WaitGroup
+	activeWorkers atomic.Int64
 
 	cancelScanner context.CancelFunc
 	scannerCtx    context.Context
@@ -77,10 +77,9 @@ func NewPool(
 	queue := NewPriorityQueue(cfg.QueueSize)
 
 	scannerMetrics := ScannerMetrics{
-		StaleChecks:             metrics.StaleChecks,
-		StaleTripsRowsRead:      metrics.StaleTripsRowsRead,
-		PositionRequests:        metrics.PositionRequests,
-		PositionRequestsQueueSz: metrics.QueueSize,
+		StaleChecks:        metrics.StaleChecks,
+		StaleTripsRowsRead: metrics.StaleTripsRowsRead,
+		PositionRequests:   metrics.PositionRequests,
 	}
 
 	scannerCfg := ScannerConfig{
@@ -112,13 +111,6 @@ func NewPool(
 func (p *Pool) Start(ctx context.Context) {
 	p.workersCtx, p.workersCancel = context.WithCancel(ctx)
 	p.scannerCtx, p.cancelScanner = context.WithCancel(ctx)
-
-	if p.metrics.QueueSize != nil {
-		p.metrics.QueueSize.Add(ctx, 0)
-	}
-	if p.metrics.WorkersActive != nil {
-		p.metrics.WorkersActive.Add(ctx, 0)
-	}
 
 	for i := 0; i < p.cfg.Workers; i++ {
 		p.workersWg.Add(1)
@@ -158,10 +150,12 @@ func (p *Pool) WaitWorkers(ctx context.Context) {
 	}
 }
 
-func (p *Pool) Cancel(ctx context.Context, tripID uuid.UUID) {
-	if p.queue.Cancel(tripID) && p.metrics.QueueSize != nil {
-		p.metrics.QueueSize.Add(ctx, -1)
-	}
+func (p *Pool) Cancel(_ context.Context, tripID uuid.UUID) {
+	p.queue.Cancel(tripID)
+}
+
+func (p *Pool) ActiveWorkers() int64 {
+	return p.activeWorkers.Load()
 }
 
 func (p *Pool) Queue() *PriorityQueue {
@@ -181,24 +175,18 @@ func (p *Pool) workerLoop(ctx context.Context, wg *sync.WaitGroup) {
 			return
 		}
 
-		if p.metrics.QueueSize != nil {
-			p.metrics.QueueSize.Add(ctx, -1)
-		}
-
 		p.processTask(ctx, task)
 	}
 }
 
 func (p *Pool) processTask(parentCtx context.Context, task Task) {
-	if !p.queue.IsActive(task.TripID) {
+	if !p.queue.IsTaskActive(task) {
 		return
 	}
-	defer p.queue.MarkDone(task.TripID)
+	defer p.queue.MarkDone(task)
 
-	if p.metrics.WorkersActive != nil {
-		p.metrics.WorkersActive.Add(parentCtx, 1)
-		defer p.metrics.WorkersActive.Add(parentCtx, -1)
-	}
+	p.activeWorkers.Add(1)
+	defer p.activeWorkers.Add(-1)
 
 	var spanOpts []trace.SpanStartOption
 	spanOpts = append(spanOpts, trace.WithSpanKind(trace.SpanKindInternal))

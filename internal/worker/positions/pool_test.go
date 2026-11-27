@@ -220,3 +220,78 @@ func TestPool_CancelPreventsPush(t *testing.T) {
 		t.Fatalf("expected 0 push calls for cancelled trip, got %d", calls)
 	}
 }
+
+func TestPool_ActiveWorkersAndInflightCancelNoDuplicate(t *testing.T) {
+	tripID := uuid.New()
+	driverID := uuid.New()
+	now := time.Now().UTC()
+
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	secondDone := make(chan struct{})
+	var callNum atomic.Int32
+
+	gateway := &fakePushGateway{}
+	gateway.onCall = func() {
+		switch callNum.Add(1) {
+		case 1:
+			close(firstStarted)
+			<-releaseFirst
+		case 2:
+			close(secondDone)
+		}
+	}
+
+	repo := &mockStaleRepo{
+		trips: []model.StaleTrip{
+			{ID: tripID, DriverID: driverID, StaleAt: now.Add(-2 * time.Minute)},
+		},
+	}
+	ticker := newFakeTicker()
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+
+	cfg := positions.PoolConfig{
+		Workers:        1,
+		QueueSize:      10,
+		RequestTimeout: 500 * time.Millisecond,
+		CheckInterval:  10 * time.Second,
+		StaleAfter:     30 * time.Second,
+		BatchSize:      10,
+	}
+
+	pool := positions.NewPool(repo, gateway, cfg, positions.PoolMetrics{}, logger, ticker)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	pool.Start(ctx)
+	ticker.Tick()
+
+	<-firstStarted
+
+	if active := pool.ActiveWorkers(); active != 1 {
+		t.Fatalf("expected 1 active worker, got %d", active)
+	}
+
+	pool.Cancel(ctx, tripID)
+
+	res, _ := pool.Queue().Push(positions.Task{
+		TripID:   tripID,
+		DriverID: driverID,
+		StaleAt:  now.Add(-1 * time.Minute),
+	})
+	if res != positions.ResultQueued {
+		t.Fatalf("expected ResultQueued for task2, got %v", res)
+	}
+
+	close(releaseFirst)
+	<-secondDone
+
+	pool.StopScanner()
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer shutdownCancel()
+	pool.WaitWorkers(shutdownCtx)
+
+	if active := pool.ActiveWorkers(); active != 0 {
+		t.Fatalf("expected 0 active workers after wait, got %d", active)
+	}
+}

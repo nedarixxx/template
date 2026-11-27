@@ -184,7 +184,7 @@ func TestPriorityQueue_Concurrent(t *testing.T) {
 				if !ok {
 					return
 				}
-				q.MarkDone(task.TripID)
+				q.MarkDone(task)
 			}
 		}()
 	}
@@ -265,5 +265,56 @@ func TestPriorityQueue_PopContextCancelled(t *testing.T) {
 	_, ok := q.Pop(ctx)
 	if ok {
 		t.Fatalf("expected false on cancelled context")
+	}
+}
+
+func TestPriorityQueue_StaleMarkDonePreservesNewTask(t *testing.T) {
+	q := positions.NewPriorityQueue(10)
+	now := time.Now().UTC()
+	tripID := uuid.New()
+	driverID := uuid.New()
+
+	res, _ := q.Push(positions.Task{
+		TripID:   tripID,
+		DriverID: driverID,
+		StaleAt:  now.Add(-2 * time.Minute),
+	})
+	if res != positions.ResultQueued {
+		t.Fatalf("expected ResultQueued, got %v", res)
+	}
+
+	task1, ok := q.Pop(context.Background())
+	if !ok {
+		t.Fatalf("expected pop task1 to succeed")
+	}
+
+	q.Cancel(tripID)
+
+	res, _ = q.Push(positions.Task{
+		TripID:   tripID,
+		DriverID: driverID,
+		StaleAt:  now.Add(-1 * time.Minute),
+	})
+	if res != positions.ResultQueued {
+		t.Fatalf("expected ResultQueued for task2, got %v", res)
+	}
+
+	q.MarkDone(task1)
+
+	if !q.IsActive(tripID) {
+		t.Fatalf("expected trip to remain marked active for new task")
+	}
+
+	res, _ = q.Push(positions.Task{
+		TripID:   tripID,
+		DriverID: driverID,
+		StaleAt:  now,
+	})
+	if res != positions.ResultDuplicate {
+		t.Fatalf("expected ResultDuplicate for task3 while task2 is queued, got %v", res)
+	}
+
+	if q.Size() != 1 {
+		t.Fatalf("expected queue size 1, got %d", q.Size())
 	}
 }
