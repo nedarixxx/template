@@ -228,17 +228,15 @@ func TestPool_ActiveWorkersAndInflightCancelNoDuplicate(t *testing.T) {
 
 	firstStarted := make(chan struct{})
 	releaseFirst := make(chan struct{})
-	secondDone := make(chan struct{})
+	firstFinished := make(chan struct{})
 	var callNum atomic.Int32
 
 	gateway := &fakePushGateway{}
 	gateway.onCall = func() {
-		switch callNum.Add(1) {
-		case 1:
+		if callNum.Add(1) == 1 {
 			close(firstStarted)
 			<-releaseFirst
-		case 2:
-			close(secondDone)
+			close(firstFinished)
 		}
 	}
 
@@ -251,7 +249,7 @@ func TestPool_ActiveWorkersAndInflightCancelNoDuplicate(t *testing.T) {
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
 
 	cfg := positions.PoolConfig{
-		Workers:        1,
+		Workers:        2,
 		QueueSize:      10,
 		RequestTimeout: 500 * time.Millisecond,
 		CheckInterval:  10 * time.Second,
@@ -279,12 +277,16 @@ func TestPool_ActiveWorkersAndInflightCancelNoDuplicate(t *testing.T) {
 		DriverID: driverID,
 		StaleAt:  now.Add(-1 * time.Minute),
 	})
-	if res != positions.ResultQueued {
-		t.Fatalf("expected ResultQueued for task2, got %v", res)
+	if res != positions.ResultDuplicate {
+		t.Fatalf("expected ResultDuplicate while worker is waiting on push service, got %v", res)
+	}
+
+	if calls := atomic.LoadInt32(&gateway.calls); calls != 1 {
+		t.Fatalf("expected exactly 1 in-flight push call, got %d", calls)
 	}
 
 	close(releaseFirst)
-	<-secondDone
+	<-firstFinished
 
 	pool.StopScanner()
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)

@@ -178,17 +178,13 @@ func (q *PriorityQueue) Cancel(tripID uuid.UUID) bool {
 	defer q.mu.Unlock()
 
 	item, exists := q.inQueue[tripID]
-	if !exists {
+	if !exists || item.index < 0 {
 		return false
 	}
 
-	wasInHeap := false
-	if item.index >= 0 {
-		heap.Remove(&q.items, item.index)
-		wasInHeap = true
-	}
+	heap.Remove(&q.items, item.index)
 	delete(q.inQueue, tripID)
-	return wasInHeap
+	return true
 }
 
 func (q *PriorityQueue) IsActive(tripID uuid.UUID) bool {
