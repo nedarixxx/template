@@ -75,7 +75,13 @@ func TestPerformShutdown_CancelsBlockedHandlerWithinTimeout(t *testing.T) {
 	timeout := 250 * time.Millisecond
 
 	start := time.Now()
-	_ = performShutdown(timeout, server, reqCancel, &stubPoolStopper{}, closeDB, nil, logger)
+	_ = performShutdown(timeout, shutdownHooks{
+		server:    server,
+		reqCancel: reqCancel,
+		pool:      &stubPoolStopper{},
+		closeDB:   closeDB,
+		logger:    logger,
+	})
 	elapsed := time.Since(start)
 
 	<-handlerDone
@@ -117,7 +123,14 @@ func TestPerformShutdown_BoundsHungCloseDBAndTelemetry(t *testing.T) {
 	timeout := 200 * time.Millisecond
 
 	start := time.Now()
-	_ = performShutdown(timeout, server, reqCancel, &stubPoolStopper{}, closeDB, shutdownTel, logger)
+	_ = performShutdown(timeout, shutdownHooks{
+		server:      server,
+		reqCancel:   reqCancel,
+		pool:        &stubPoolStopper{},
+		closeDB:     closeDB,
+		shutdownTel: shutdownTel,
+		logger:      logger,
+	})
 	elapsed := time.Since(start)
 
 	if elapsed > timeout+100*time.Millisecond {

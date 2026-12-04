@@ -61,3 +61,48 @@ func TestRegisterPositionPoolGauges_ExportsAsGauge(t *testing.T) {
 		}
 	}
 }
+
+func TestRegisterConsumerLagGauge_ExportsAsGauge(t *testing.T) {
+	reader := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	defer func() { _ = mp.Shutdown(context.Background()) }()
+
+	meter := mp.Meter("trip-service-test")
+
+	reg, err := telemetry.RegisterConsumerLagGauge(
+		meter,
+		"trip.commands.v1",
+		func() map[int32]int64 {
+			return map[int32]int64{0: 5, 1: 0}
+		},
+	)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	defer func() { _ = reg.Unregister() }()
+
+	var rm metricdata.ResourceMetrics
+	if err := reader.Collect(context.Background(), &rm); err != nil {
+		t.Fatalf("collect failed: %v", err)
+	}
+
+	var found bool
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			if m.Name != "tripgo.commands.consumer.lag" {
+				continue
+			}
+			gauge, ok := m.Data.(metricdata.Gauge[int64])
+			if !ok {
+				t.Fatalf("expected Gauge[int64], got %T", m.Data)
+			}
+			if len(gauge.DataPoints) != 2 {
+				t.Fatalf("expected 2 partition data points, got %d", len(gauge.DataPoints))
+			}
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected tripgo.commands.consumer.lag metric")
+	}
+}

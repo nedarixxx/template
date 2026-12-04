@@ -177,3 +177,27 @@ func (r *Repository) GetStaleTrips(
 
 	return result, nil
 }
+
+func (r *Repository) IsCommandProcessed(ctx context.Context, commandID uuid.UUID) (bool, error) {
+	exec := r.getExecutor(ctx)
+
+	query, args, err := psql.Select("1").
+		From("processed_commands").
+		Where(sq.Eq{"command_id": commandID}).
+		Limit(1).
+		ToSql()
+	if err != nil {
+		return false, fmt.Errorf("build check processed command query: %w", err)
+	}
+
+	var dummy int
+	err = exec.QueryRow(ctx, query, args...).Scan(&dummy)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, nil
+		}
+		return false, fmt.Errorf("check processed command: %w", err)
+	}
+
+	return true, nil
+}

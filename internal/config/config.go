@@ -4,11 +4,13 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
 type Config struct {
 	HTTPAddr        string
+	GRPCAddr        string
 	DatabaseURL     string
 	LogLevel        string
 	ShutdownTimeout time.Duration
@@ -24,13 +26,22 @@ type Config struct {
 	PositionWorkers       int
 	PositionQueueSize     int
 	PositionBatchSize     int
+	PushTransport         string
 	PushHTTPURL           string
+	PushGRPCAddr          string
 	PushRequestTimeout    time.Duration
+
+	BrokerBrokers        []string
+	TripEventsTopic      string
+	TripCommandsTopic    string
+	TripCommandsDLQTopic string
+	ConsumerGroup        string
 }
 
 func Load() (*Config, error) {
 	cfg := &Config{
 		HTTPAddr:              getEnv("HTTP_ADDR", ":8080"),
+		GRPCAddr:              getEnv("GRPC_ADDR", ":9091"),
 		DatabaseURL:           getEnv("DATABASE_URL", "postgres://tripgo:tripgo@localhost:22032/tripgo?sslmode=disable"),
 		LogLevel:              getEnv("LOG_LEVEL", "info"),
 		ShutdownTimeout:       getDurationEnv("SHUTDOWN_TIMEOUT", 10*time.Second),
@@ -44,8 +55,15 @@ func Load() (*Config, error) {
 		PositionWorkers:       getIntEnv("POSITION_WORKERS", 4),
 		PositionQueueSize:     getIntEnv("POSITION_QUEUE_SIZE", 100),
 		PositionBatchSize:     getIntEnv("POSITION_BATCH_SIZE", 100),
+		PushTransport:         strings.ToLower(getEnv("PUSH_TRANSPORT", "grpc")),
 		PushHTTPURL:           getEnv("PUSH_HTTP_URL", "http://localhost:8090"),
+		PushGRPCAddr:          getEnv("PUSH_GRPC_ADDR", "localhost:9095"),
 		PushRequestTimeout:    getDurationEnv("PUSH_REQUEST_TIMEOUT", 1*time.Second),
+		BrokerBrokers:         getSliceEnv("BROKER_BROKERS", []string{"localhost:19092"}),
+		TripEventsTopic:       getEnv("TRIP_EVENTS_TOPIC", "trip.events.v1"),
+		TripCommandsTopic:     getEnv("TRIP_COMMANDS_TOPIC", "trip.commands.v1"),
+		TripCommandsDLQTopic:  getEnv("TRIP_COMMANDS_DLQ_TOPIC", "trip.commands.v1.dlq"),
+		ConsumerGroup:         getEnv("CONSUMER_GROUP", "trip-service"),
 	}
 
 	if cfg.DatabaseURL == "" {
@@ -53,6 +71,25 @@ func Load() (*Config, error) {
 	}
 
 	return cfg, nil
+}
+
+func getSliceEnv(key string, defaultVal []string) []string {
+	valStr := os.Getenv(key)
+	if valStr == "" {
+		return defaultVal
+	}
+	parts := strings.Split(valStr, ",")
+	res := make([]string, 0, len(parts))
+	for _, p := range parts {
+		trimmed := strings.TrimSpace(p)
+		if trimmed != "" {
+			res = append(res, trimmed)
+		}
+	}
+	if len(res) == 0 {
+		return defaultVal
+	}
+	return res
 }
 
 func getEnv(key, defaultVal string) string {

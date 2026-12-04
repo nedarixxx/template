@@ -144,3 +144,23 @@ func (r *Repository) UpdateLastPositionAt(ctx context.Context, tripID uuid.UUID,
 
 	return nil
 }
+
+func (r *Repository) MarkCommandProcessed(ctx context.Context, commandID, tripID uuid.UUID) (bool, error) {
+	exec := r.getExecutor(ctx)
+
+	query, args, err := psql.Insert("processed_commands").
+		Columns("command_id", "trip_id").
+		Values(commandID, tripID).
+		Suffix("ON CONFLICT (command_id) DO NOTHING").
+		ToSql()
+	if err != nil {
+		return false, fmt.Errorf("build insert processed command query: %w", err)
+	}
+
+	tag, err := exec.Exec(ctx, query, args...)
+	if err != nil {
+		return false, fmt.Errorf("exec insert processed command: %w", err)
+	}
+
+	return tag.RowsAffected() > 0, nil
+}

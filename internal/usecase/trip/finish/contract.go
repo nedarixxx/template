@@ -18,4 +18,12 @@ type (
 	txManager interface {
 		Do(ctx context.Context, fn func(ctx context.Context) error) error
 	}
+
+	eventPublisher interface {
+		PublishTripCompleted(ctx context.Context, trip model.Trip) error
+	}
+
+	tripClosedNotifier interface {
+		CloseTrip(tripID uuid.UUID)
+	}
 )

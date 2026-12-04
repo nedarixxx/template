@@ -24,4 +24,8 @@ type (
 	queueCanceler interface {
 		Cancel(ctx context.Context, tripID uuid.UUID)
 	}
+
+	positionBroadcaster interface {
+		Publish(pos model.TripPosition)
+	}
 )

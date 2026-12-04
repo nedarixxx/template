@@ -3,10 +3,12 @@ package telemetry
 import (
 	"context"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
@@ -30,11 +32,19 @@ type Telemetry struct {
 	HTTPRequestDuration metric.Float64Histogram
 	HTTPActiveRequests  metric.Int64UpDownCounter
 
+	GRPCRequestDuration metric.Float64Histogram
+	GRPCActiveRequests  metric.Int64UpDownCounter
+
 	PositionsSavedCounter     metric.Int64Counter
 	StaleChecksCounter        metric.Int64Counter
 	StaleTripsRowsReadCounter metric.Int64Counter
 	PositionRequestsCounter   metric.Int64Counter
 	PositionRequestsDuration  metric.Float64Histogram
+	PushRequestsCounter       metric.Int64Counter
+
+	EventsPublishedCounter  metric.Int64Counter
+	CommandsConsumedCounter metric.Int64Counter
+	CommandsDLQCounter      metric.Int64Counter
 }
 
 func Init(ctx context.Context, serviceName string) (*Telemetry, func(context.Context) error, error) {
@@ -176,6 +186,36 @@ func Init(ctx context.Context, serviceName string) (*Telemetry, func(context.Con
 		metric.WithUnit("s"),
 	)
 
+	grpcDuration, _ := meter.Float64Histogram("grpc.server.request.duration",
+		metric.WithDescription("Duration of gRPC requests in seconds"),
+		metric.WithUnit("s"),
+	)
+
+	grpcActive, _ := meter.Int64UpDownCounter("grpc.server.active_requests",
+		metric.WithDescription("Number of active gRPC requests"),
+		metric.WithUnit("{requests}"),
+	)
+
+	pushRequests, _ := meter.Int64Counter("tripgo.push.requests",
+		metric.WithDescription("Push gRPC gateway requests by status code"),
+		metric.WithUnit("{requests}"),
+	)
+
+	eventsPublished, _ := meter.Int64Counter("tripgo.events.published",
+		metric.WithDescription("Total number of published domain events"),
+		metric.WithUnit("{events}"),
+	)
+
+	commandsConsumed, _ := meter.Int64Counter("tripgo.commands.consumed",
+		metric.WithDescription("Total number of consumed trip commands"),
+		metric.WithUnit("{commands}"),
+	)
+
+	commandsDLQ, _ := meter.Int64Counter("tripgo.commands.dlq",
+		metric.WithDescription("Total number of commands sent to DLQ"),
+		metric.WithUnit("{messages}"),
+	)
+
 	shutdown := func(shutdownCtx context.Context) error {
 		_ = tp.Shutdown(shutdownCtx)
 		_ = mp.Shutdown(shutdownCtx)
@@ -188,11 +228,17 @@ func Init(ctx context.Context, serviceName string) (*Telemetry, func(context.Con
 		TripsCompletedCounter:     tripsCompleted,
 		HTTPRequestDuration:       httpDuration,
 		HTTPActiveRequests:        activeRequests,
+		GRPCRequestDuration:       grpcDuration,
+		GRPCActiveRequests:        grpcActive,
 		PositionsSavedCounter:     positionsSaved,
 		StaleChecksCounter:        staleChecks,
 		StaleTripsRowsReadCounter: rowsRead,
 		PositionRequestsCounter:   posRequests,
 		PositionRequestsDuration:  posReqDuration,
+		PushRequestsCounter:       pushRequests,
+		EventsPublishedCounter:    eventsPublished,
+		CommandsConsumedCounter:   commandsConsumed,
+		CommandsDLQCounter:        commandsDLQ,
 	}, shutdown, nil
 }
 
@@ -233,5 +279,45 @@ func (t *Telemetry) RegisterPositionPoolMetrics(queueSize, workersActive func() 
 		return nil
 	}
 	_, err := RegisterPositionPoolGauges(t.meter, queueSize, workersActive)
+	return err
+}
+
+func RegisterConsumerLagGauge(meter metric.Meter, topic string, lagFn func() map[int32]int64) (metric.Registration, error) {
+	if meter == nil {
+		return nil, nil
+	}
+
+	lagGauge, err := meter.Int64ObservableGauge("tripgo.commands.consumer.lag",
+		metric.WithDescription("Current consumer lag per partition"),
+		metric.WithUnit("{messages}"),
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	return meter.RegisterCallback(func(_ context.Context, o metric.Observer) error {
+		if lagFn == nil {
+			return nil
+		}
+		partitions := lagFn()
+		if len(partitions) == 0 {
+			o.ObserveInt64(lagGauge, 0, metric.WithAttributes(attribute.String("topic", topic)))
+			return nil
+		}
+		for partition, lag := range partitions {
+			o.ObserveInt64(lagGauge, lag, metric.WithAttributes(
+				attribute.String("topic", topic),
+				attribute.String("partition", strconv.FormatInt(int64(partition), 10)),
+			))
+		}
+		return nil
+	}, lagGauge)
+}
+
+func (t *Telemetry) RegisterConsumerLagMetrics(topic string, lagFn func() map[int32]int64) error {
+	if t == nil || t.meter == nil {
+		return nil
+	}
+	_, err := RegisterConsumerLagGauge(t.meter, topic, lagFn)
 	return err
 }

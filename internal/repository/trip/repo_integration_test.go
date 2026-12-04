@@ -617,3 +617,64 @@ LIMIT 10;`
 		t.Fatalf("expected explain plan to use trips_stale_active_idx, plan was:\n%s", planText)
 	}
 }
+
+func TestRepository_ProcessedCommands(t *testing.T) {
+	pool := getTestPool(t)
+	defer pool.Close()
+
+	repo := repoTrip.New(pool)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	tripID := uuid.New()
+	commandID := uuid.New()
+
+	tr := model.Trip{
+		ID:         tripID,
+		UserID:     uuid.New(),
+		DriverID:   uuid.New(),
+		StartPoint: model.Coordinates{Latitude: 55.75, Longitude: 37.61},
+		EndPoint:   model.Coordinates{Latitude: 55.76, Longitude: 37.62},
+		Price:      450,
+		Status:     model.StatusActive,
+		StartedAt:  now,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+	}
+
+	if err := repo.Save(ctx, tr); err != nil {
+		t.Fatalf("failed to save trip: %v", err)
+	}
+
+	processed, err := repo.IsCommandProcessed(ctx, commandID)
+	if err != nil {
+		t.Fatalf("unexpected error checking command: %v", err)
+	}
+	if processed {
+		t.Fatalf("expected command not to be processed yet")
+	}
+
+	inserted, err := repo.MarkCommandProcessed(ctx, commandID, tripID)
+	if err != nil {
+		t.Fatalf("failed to mark command processed: %v", err)
+	}
+	if !inserted {
+		t.Fatalf("expected first MarkCommandProcessed to insert row")
+	}
+
+	processed, err = repo.IsCommandProcessed(ctx, commandID)
+	if err != nil {
+		t.Fatalf("unexpected error checking processed command: %v", err)
+	}
+	if !processed {
+		t.Fatalf("expected command to be marked processed")
+	}
+
+	insertedAgain, err := repo.MarkCommandProcessed(ctx, commandID, tripID)
+	if err != nil {
+		t.Fatalf("unexpected error on duplicate MarkCommandProcessed: %v", err)
+	}
+	if insertedAgain {
+		t.Fatalf("expected duplicate MarkCommandProcessed to return inserted=false")
+	}
+}

@@ -9,16 +9,36 @@ import (
 	"github.com/nedarixxx/template/internal/model"
 )
 
-type UseCase struct {
-	repo      tripRepository
-	txManager txManager
+type Option func(*UseCase)
+
+func WithEventPublisher(pub eventPublisher) Option {
+	return func(u *UseCase) {
+		u.publisher = pub
+	}
 }
 
-func New(repo tripRepository, tx txManager) *UseCase {
-	return &UseCase{
+func WithTripClosedNotifier(notifier tripClosedNotifier) Option {
+	return func(u *UseCase) {
+		u.closedNotifier = notifier
+	}
+}
+
+type UseCase struct {
+	repo           tripRepository
+	txManager      txManager
+	publisher      eventPublisher
+	closedNotifier tripClosedNotifier
+}
+
+func New(repo tripRepository, tx txManager, opts ...Option) *UseCase {
+	u := &UseCase{
 		repo:      repo,
 		txManager: tx,
 	}
+	for _, opt := range opts {
+		opt(u)
+	}
+	return u
 }
 
 func (u *UseCase) Execute(ctx context.Context, id uuid.UUID) (model.Trip, error) {
@@ -52,6 +72,13 @@ func (u *UseCase) Execute(ctx context.Context, id uuid.UUID) (model.Trip, error)
 	})
 	if err != nil {
 		return model.Trip{}, err
+	}
+
+	if u.closedNotifier != nil {
+		u.closedNotifier.CloseTrip(id)
+	}
+	if u.publisher != nil {
+		_ = u.publisher.PublishTripCompleted(ctx, updatedTrip)
 	}
 
 	return updatedTrip, nil

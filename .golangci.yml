@@ -85,6 +85,14 @@ linters:
               desc: "http не может зависеть от репозиториев"
             - pkg: github.com/nedarixxx/template/internal/infra
               desc: "http не может зависеть от инфраструктуры"
+        grpc:
+          files:
+            - "**/internal/grpc/**"
+          deny:
+            - pkg: github.com/nedarixxx/template/internal/repository
+              desc: "grpc не может зависеть от репозиториев"
+            - pkg: github.com/nedarixxx/template/internal/infra
+              desc: "grpc не может зависеть от инфраструктуры"
 
     forbidigo:
       forbid:
@@ -112,8 +120,10 @@ linters:
       - third_party$
       - builtin$
       - examples$
+      - internal/generated/
       - api/
       - gen/
+      - internal/generated/
 
 formatters:
   enable:
@@ -135,3 +145,4 @@ formatters:
       - third_party$
       - builtin$
       - examples$
+      - internal/generated/

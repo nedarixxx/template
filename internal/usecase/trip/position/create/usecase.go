@@ -17,18 +17,31 @@ type Command struct {
 	RecordedAt  time.Time
 }
 
-type UseCase struct {
-	repo      tripRepository
-	txManager txManager
-	canceler  queueCanceler
+type Option func(*UseCase)
+
+func WithPositionBroadcaster(b positionBroadcaster) Option {
+	return func(u *UseCase) {
+		u.broadcaster = b
+	}
 }
 
-func New(repo tripRepository, tx txManager, canceler queueCanceler) *UseCase {
-	return &UseCase{
+type UseCase struct {
+	repo        tripRepository
+	txManager   txManager
+	canceler    queueCanceler
+	broadcaster positionBroadcaster
+}
+
+func New(repo tripRepository, tx txManager, canceler queueCanceler, opts ...Option) *UseCase {
+	u := &UseCase{
 		repo:      repo,
 		txManager: tx,
 		canceler:  canceler,
 	}
+	for _, opt := range opts {
+		opt(u)
+	}
+	return u
 }
 
 func (u *UseCase) Execute(ctx context.Context, cmd Command) (model.TripPosition, error) {
@@ -85,6 +98,9 @@ func (u *UseCase) Execute(ctx context.Context, cmd Command) (model.TripPosition,
 
 	if u.canceler != nil {
 		u.canceler.Cancel(ctx, cmd.TripID)
+	}
+	if u.broadcaster != nil {
+		u.broadcaster.Publish(saved)
 	}
 
 	return saved, nil

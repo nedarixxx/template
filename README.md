@@ -1,6 +1,6 @@
-# Trip Service (Lab 03)
+# Trip Service (Lab 04)
 
-Сервис управления поездками платформы TripGo. Реализован по принципам Clean Architecture с соблюдением строгой изоляции слоёв, транзакционной целостности и сквозной наблюдаемости (OpenTelemetry, JSON slog, Jaeger).
+Сервис управления поездками платформы TripGo. Реализован по принципам Clean Architecture с соблюдением строгой изоляции слоёв, двумя транспортами (HTTP и gRPC), транзакционной целостностью, асинхронным взаимодействием через Kafka/Redpanda и сквозной наблюдаемостью (OpenTelemetry, JSON slog, Jaeger).
 
 ---
 
@@ -9,7 +9,8 @@
 * Go 1.26+ (или 1.24+)
 * PostgreSQL 16+
 * Docker & Docker Compose
-* make / tripgoctl
+* `protoc` (с плагинами `protoc-gen-go`, `protoc-gen-go-grpc`)
+* `make` / `tripgoctl`
 
 ---
 
@@ -25,6 +26,7 @@ make up
 ```
 
 * **HTTP API:** `http://localhost:8080`
+* **gRPC API:** `localhost:9091`
 * **Jaeger Web UI:** `http://localhost:22686`
 * **PostgreSQL:** `localhost:22032` (логин: `tripgo`, пароль: `tripgo`, база: `tripgo`)
 
@@ -36,9 +38,10 @@ make down
 
 ### Вариант 2. Локальный запуск через окружение
 
-1. Поднять окружение базы данных и трассировки:
+1. Поднять окружение базы данных, трассировки и Redpanda:
    ```bash
    tripgoctl environment start
+   tripgoctl connect
    ```
 
 2. Применить миграции базы данных:
@@ -55,7 +58,7 @@ make down
 
 ## Эндпоинты сервиса
 
-### Бизнес-API
+### HTTP API
 
 * `POST /api/v1/trips` — создание поездки (возвращает `201 Created` или `409 Conflict`, если водитель занят).
 * `GET /api/v1/trips/{tripId}` — получение информации о поездке (`200 OK` или `404 Not Found`).
@@ -72,12 +75,12 @@ make down
 
 ## Тестирование и линтинг
 
-* **Unit-тесты бизнес-логики (Domain, UseCase, HTTP Handlers — 100% покрытия):**
+* **Unit-тесты бизнес-логики (Domain, UseCase, HTTP, gRPC, Consumer, Worker Pool):**
   ```bash
   make test
   ```
 
-* **Полный прогон с интеграционными тестами базы данных (Repository):**
+* **Полный прогон с интеграционными тестами базы данных и Kafka:**
   ```bash
   make test-all
   ```
@@ -100,6 +103,7 @@ make down
 | Переменная | Описание | Значение по умолчанию |
 | --- | --- | --- |
 | `HTTP_ADDR` | Адрес HTTP-сервера | `:8080` |
+| `GRPC_ADDR` | Адрес gRPC-сервера | `:9091` |
 | `LOG_LEVEL` | Уровень логирования (`debug`, `info`, `warn`, `error`) | `info` |
 | `SHUTDOWN_TIMEOUT` | Таймаут graceful shutdown | `10s` |
 | `DATABASE_URL` | Строка подключения к PostgreSQL | `postgres://tripgo:tripgo@localhost:22032/tripgo?sslmode=disable` |
@@ -113,9 +117,16 @@ make down
 | `POSITION_WORKERS` | Количество воркеров в пуле отправки пушей | `4` |
 | `POSITION_QUEUE_SIZE` | Размер ограниченной очереди задач на опрос координат | `100` |
 | `POSITION_BATCH_SIZE` | Размер порции при keyset-пагинации выборки устаревших поездок | `100` |
-| `PUSH_HTTP_URL` | Базовый URL Push Service API | `http://localhost:8090` |
-| `PUSH_REQUEST_TIMEOUT` | Таймаут HTTP-запроса к Push Service | `1s` |
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | Эндпоинт экспортера OpenTelemetry (gRPC) | `localhost:22317` |
+| `PUSH_TRANSPORT` | Транспорт гейтвея Push Service (`grpc` или `http`) | `grpc` |
+| `PUSH_HTTP_URL` | Базовый URL Push Service HTTP API | `http://localhost:8090` |
+| `PUSH_GRPC_ADDR` | Адрес Push Service gRPC API | `localhost:9095` |
+| `PUSH_REQUEST_TIMEOUT` | Таймаут запроса к Push Service | `1s` |
+| `BROKER_BROKERS` | Список брокеров Kafka/Redpanda (через запятую) | `localhost:19092` |
+| `TRIP_EVENTS_TOPIC` | Топик исходящих событий о завершении поездки | `trip.events.v1` |
+| `TRIP_COMMANDS_TOPIC` | Топик входящих команд создания поездки | `trip.commands.v1` |
+| `TRIP_COMMANDS_DLQ_TOPIC` | Dead Letter Queue для необработанных команд | `trip.commands.v1.dlq` |
+| `CONSUMER_GROUP` | Имя consumer-группы Kafka | `trip-service` |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | Эндпоинт экспортера OpenTelemetry | `localhost:22317` |
 
 ---
 
@@ -123,11 +134,96 @@ make down
 
 Проект организован по правилам Clean Architecture с контролем направлений зависимостей через линтер `depguard`:
 
-* `internal/domain/trip` — ядро бизнес-логики: сущности, доменные инварианты, статусы и ошибки (покрытие тестами **100.0%**). Не зависит от внешних слоёв.
-* `internal/usecase/trip/...` — сценарии использования (`create`, `get`, `finish`) и оркестрация бизнес-логики (покрытие тестами **100.0%**). Зависит только от домена и интерфейсов хранилища.
-* `internal/http/trip/...` — транспортный уровень Chi: маршрутизация, валидация DTO, инкремент метрик и маппинг ошибок в формат RFC 7807 Problem Details (покрытие тестами **100.0%**).
-* `internal/repository/trip` — персистентность данных в PostgreSQL на базе `pgxpool` и драйвера `otelpgx` (покрытие тестами **78.5%**).
+* `internal/domain/trip` — ядро бизнес-логики: сущности, доменные инварианты, статусы и ошибки. Не зависит от внешних слоёв.
+* `internal/usecase/trip/...` — сценарии использования (`create`, `get`, `finish`, `position/create`, `position/list`) и оркестрация бизнес-логики. Зависит только от домена и интерфейсов хранилища.
+* `internal/http/...` и `internal/grpc/...` — равноправные транспортные слои над одними usecase: маршрутизация, валидация DTO/proto, инкремент метрик и маппинг доменных ошибок.
+* `internal/consumer/tripcommands` — обработчик входящих команд создания поездки из Kafka с транзакционной идемпотентностью.
+* `internal/gateway/push` — клиенты Push Service (gRPC по умолчанию и HTTP).
+* `internal/repository/trip` — персистентность данных в PostgreSQL на базе `pgxpool` и драйвера `otelpgx` (включая inbox-таблицу `processed_commands`).
+* `internal/infra/kafka` — producer событий, consumer-группа с ручным коммитом, DLQ и учёт лага.
 * `internal/infra/telemetry` — сквозная трассировка OpenTelemetry, сбор метрик и структурированное JSON-логирование `slog` с обогащением контекста `trace_id` и `span_id`.
+
+---
+
+## gRPC и события (Лабораторная работа 04)
+
+### 1. Protobuf и кодогенерация
+
+Контракт сервиса описан в [contracts/proto/trip/v1/trip_service.proto](contracts/proto/trip/v1/trip_service.proto). Генерация OpenAPI-заглушек и protobuf/gRPC кода (`internal/generated/...`) выполняется командой `make generate`:
+
+```bash
+make generate
+```
+
+Сервер предоставляет методы `tripgo.trip.v1.TripService`:
+
+| Метод | Описание |
+| --- | --- |
+| `CreateTrip` | Создание новой поездки |
+| `GetTrip` | Получение поездки по `trip_id` |
+| `FinishTrip` | Завершение активной поездки и публикация события |
+| `AddPosition` | Добавление координаты и рассылка в открытые потоки |
+| `ListPositions` | Получение истории координат с фильтрами `from`, `to`, `limit` |
+| `WatchTripPositions` | Server-streaming подписка на новые координаты активной поездки (★) |
+
+На сервере подключены `grpc_health_v1`, gRPC reflection и цепочка interceptor'ов (`Recover`, `Tracing`, `Logging`, `Metrics` для unary и stream вызовов).
+
+### 2. Маппинг доменных ошибок в gRPC и HTTP
+
+Единая функция маппинга расположена в `internal/grpc/domainerror`:
+
+| Доменная ошибка | gRPC-код | HTTP-код |
+| --- | --- | --- |
+| `ValidationError` / некорректный запрос | `INVALID_ARGUMENT` | `400` |
+| `ErrTripNotFound` | `NOT_FOUND` | `404` |
+| `ErrTripCompleted` | `FAILED_PRECONDITION` | `409` |
+| `ErrDriverBusy` | `ALREADY_EXISTS` | `409` |
+| Прочие внутренние ошибки | `INTERNAL` | `500` |
+
+### 3. Перевод гейтвея Push Service на gRPC
+
+Интерфейс гейтвея в `internal/worker/positions` и бизнес-код `usecase` не менялись. Выбор реализации задаётся переменной `PUSH_TRANSPORT` (по умолчанию `grpc`):
+* `grpc` — использует `internal/gateway/push.GRPCClient` (одно долгоживущее соединение к `PUSH_GRPC_ADDR`, таймаут `PUSH_REQUEST_TIMEOUT` через `context.WithTimeout`, различение кодов `UNAVAILABLE`, `DEADLINE_EXCEEDED`, `RESOURCE_EXHAUSTED` в логах и метрике `tripgo.push.requests`, инъекция W3C TraceContext в gRPC metadata).
+* `http` — сохранена HTTP-реализация на `PUSH_HTTP_URL` в качестве резервной опции через env.
+
+### 4. Топики Kafka, ключи и заголовки
+
+| Топик | Назначение | Ключ | Заголовки |
+| --- | --- | --- | --- |
+| `trip.events.v1` | Публикация `TripCompletedEvent` при завершении поездки | `trip_id` | `event_type` (`trip.completed`), `event_id` (UUID, совпадает с телом), `content-type: application/json`, `traceparent`/`tracestate` |
+| `trip.commands.v1` | Потребление `CreateTripCommand` группой `trip-service` | `driver_id` | `content-type: application/json`, опционально `traceparent`/`tracestate` |
+| `trip.commands.v1.dlq` | Сообщения, которые не удалось обработать | `driver_id` (оригинальный) | `dlq.reason`, `dlq.error`, `dlq.original_topic`, `dlq.original_partition`, `dlq.original_offset`, `dlq.occurred_at`, трассировочные заголовки |
+
+Ключ `driver_id` для команд гарантирует попадание всех команд по одному водителю в одну партицию и их последовательную обработку. Ключ `trip_id` для событий сохраняет порядок событий одной поездки.
+
+### 5. Обработка ошибок consumer'а и идемпотентность
+
+Consumer читает `trip.commands.v1` с отключённым автокоммитом; партиции обрабатываются параллельно с ограниченной конкурентностью, внутри одной партиции — строго по порядку:
+
+```
+Сообщение из trip.commands.v1
+   │
+   ├─► Невалидный JSON или ошибка валидации ──► DLQ (dlq.reason) + ручной commit
+   │
+   └─► Транзакция PostgreSQL (TxManager):
+          ├─ command_id уже в processed_commands ─► метрика result="duplicate" + ручной commit
+          ├─ command_id новый, водитель занят ─────► DLQ (dlq.reason="driver_busy") + ручной commit
+          ├─ прочий сбой обработки ───────────────► DLQ (dlq.reason="processing_error") + ручной commit
+          └─ успех: INSERT trips + INSERT processed_commands ─► метрика result="success" + ручной commit
+```
+
+Оффсет коммитится вручную только после успешной обработки (или после успешной записи в DLQ).
+
+### 6. Где может потеряться событие `TripCompletedEvent`
+
+При завершении поездки транзакция в PostgreSQL (`UPDATE trips` + `trip_status_history`) фиксируется первой, и уже после коммита вызывается публикация `TripCompletedEvent` в Kafka. Ошибка брокера логируется с уровнем `Error` и учитывается в метрике `tripgo.events.published{result="error"}`, но не откатывает транзакцию и не ломает ответ клиенту (`200 OK` / gRPC `OK`).
+
+**Точка потери события:** если между коммитом транзакции в PostgreSQL и подтверждением записи от Kafka процесс упадёт или брокер окажется недоступен, поездка в БД останется в статусе `completed`, а событие `TripCompletedEvent` не попадёт в `trip.events.v1`. Это решается паттерном Transactional Outbox в ЛР5.
+
+### 7. Сквозная трассировка и `WatchTripPositions` (★)
+
+* **W3C TraceContext:** gRPC-интерсепторы и клиент Push Service передают `traceparent`/`tracestate` в gRPC metadata; Kafka producer (`publish` спан с `messaging.destination.name`) записывает контекст в заголовки сообщения, а consumer (`consume` спан) извлекает его и продолжает тот же `trace_id`.
+* **`WatchTripPositions`:** подписка реализована через `internal/positionstream.Hub` с буферизованным каналом на каждого подписчика. При сохранении координаты (как по HTTP, так и по gRPC) точка доставляется всем активным подписчикам поездки; при завершении поездки или остановке сервиса потоки корректно закрываются; медленный клиент при переполнении буфера отключается с кодом `RESOURCE_EXHAUSTED` без блокировки остальных подписчиков.
 
 ---
 
@@ -154,7 +250,7 @@ make down
                                      │    Worker Pool     │ (POSITION_WORKERS горутин,
                                      │ (Fixed Goroutines) │  Span OpenTelemetry с trace.Link)
                                      └─────────┬──────────┘
-                                               │ HTTP POST /api/v1/push
+                                               │ Push Service (gRPC / HTTP)
                                                ▼
                                      ┌────────────────────┐
                                      │    Push Service    │ (Команда REQUEST_POSITION)
@@ -170,8 +266,10 @@ make down
 * `POSITION_WORKERS` (по умолчанию `4`): фиксированное количество параллельных горутин-воркеров, обрабатывающих задачи из очереди.
 * `POSITION_QUEUE_SIZE` (по умолчанию `100`): максимальная емкость очереди задач на опрос координат.
 * `POSITION_BATCH_SIZE` (по умолчанию `100`): размер порции (батча) при keyset-пагинации выборки устаревших поездок из БД.
-* `PUSH_HTTP_URL` (по умолчанию `http://localhost:8090`): базовый URL Push Service API для отправки команды `REQUEST_POSITION`.
-* `PUSH_REQUEST_TIMEOUT` (по умолчанию `1s`): таймаут HTTP-клиента при отправке запроса в Push Service.
+* `PUSH_TRANSPORT` (по умолчанию `grpc`): транспорт клиента Push Service (`grpc` или `http`).
+* `PUSH_GRPC_ADDR` (по умолчанию `localhost:9095`): адрес Push Service gRPC API.
+* `PUSH_HTTP_URL` (по умолчанию `http://localhost:8090`): базовый URL Push Service HTTP API.
+* `PUSH_REQUEST_TIMEOUT` (по умолчанию `1s`): таймаут клиента при отправке запроса в Push Service.
 
 ### 3. Keyset-пагинация (бонусное задание ★)
 
@@ -199,27 +297,16 @@ make down
    * Если поездка уже находится в очереди или в данный момент опрашивается воркером (`inFlight`), повторная попытка добавления игнорируется без создания дублирующих задач.
 
 2. **Отмена при поступлении координаты (`Cancel`):**
-   * При вызове эндпоинта `POST /api/v1/trips/{tripId}/positions` UseCase вызывает `canceler.Cancel(tripID)`.
-   * Если задача находилась в очереди, она помечается отмененной (`cancelled = true`).
-   * Воркер при извлечении такой задачи пропускает отправку пуша, экономя ресурсы сети и устройства.
+   * При вызове эндпоинта `POST /api/v1/trips/{tripId}/positions` (или gRPC `AddPosition`) UseCase вызывает `canceler.Cancel(tripID)`.
+   * Если задача ещё ждёт в куче, она удаляется из очереди до отправки пуша. Если задача уже выполняется воркером, отметка `in-flight` сохраняется до ответа Push Service, чтобы не ушли два параллельных запроса.
 
 3. **Поведение при переполнении очереди (`capacity == POSITION_QUEUE_SIZE`):**
    * Если входящая поездка **старше** (время `stale_at` меньше), чем самая «свежая» поездка из находящихся в очереди:
      * Самая свежая поездка извлекается из очереди и **вытесняется** (`ResultEvicted`).
      * Входящая старая поездка вставляется в очередь на её место.
-     * Логируется предупреждение `slog.Warn("position request evicted from queue", ...)`, метрика `tripgo.position_requests` увеличивается с атрибутом `result="evicted"`.
    * Если входящая поездка **свежее**, чем самая свежая в очереди:
-     * Входящая поездка **отбрасывается** (`ResultDropped`).
-     * Логируется предупреждение `slog.Warn("position request dropped: queue is full of older tasks", ...)`, метрика `tripgo.position_requests` увеличивается с атрибутом `result="dropped"`.
-     * Сканер мгновенно прекращает дальнейшее чтение батчей в текущем цикле тикера, так как очередь заполнена более приоритетными задачами.
-
-### 5. Graceful Shutdown
-
-Остановка приложения выполняется строго поэтапно:
-1. `server.Shutdown(shutdownCtx)` — прекращение приёма входящих HTTP-запросов и ожидание завершения текущих.
-2. `positionsPool.StopScanner()` — мгновенная остановка тикера и фонового сканера.
-3. `positionsPool.WaitWorkers(shutdownCtx)` — закрытие очереди на вход (`CloseInput`), ожидание разбора оставшихся в очереди задач воркерами с соблюдением общего таймаута контекста.
-4. `container.Close()` — корректное закрытие пула соединений PostgreSQL (`pool.Close()`) и экспорт оставшейся телеметрии OpenTelemetry.
+     * Входящая поездка **отбрасывается** (`ResultDropped`), метрика `tripgo.position_requests` увеличивается с атрибутом `result="dropped"`.
+     * Сканер прекращает чтение дальнейших батчей в текущем тике.
 
 ---
 
@@ -229,46 +316,31 @@ make down
 
 * Использован стандартный пакет `log/slog` с выводом в формате JSON (`slog.NewJSONHandler`).
 * Реализован кастомный обработчик `traceHandler`, который перехватывает записи логов и извлекает текущие `trace_id` и `span_id` из OpenTelemetry span context (W3C standard), автоматически обогащая каждую строку лога.
-* Middleware `Logging` фиксирует каждый завершённый запрос с атрибутами:
-  * `method` (HTTP метод)
-  * `route` (шаблон маршрута, например `/api/v1/trips/{tripId}`)
-  * `status` (код ответа)
-  * `duration_ms` (длительность обработки в миллисекундах)
+* Middleware `Logging` фиксирует каждый завершённый запрос с атрибутами `method`, `route`, `status`, `duration_ms`.
 
 ### 2. Распределённая трассировка (OpenTelemetry + Jaeger)
 
-* Инициализирован глобальный `TracerProvider` с OTLP gRPC экспортером (`go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc`), передающим данные в Jaeger (порт `22317` / `4317`).
-* Входящие HTTP-запросы обогащаются спанами через middleware `Tracing`, поддерживающее распространение контекста по заголовку `traceparent`.
-* Запросы к PostgreSQL трассируются драйвером `otelpgx`: вызовы `BeginTx`, `QueryRow`, `Exec`, `Commit` и `Rollback` создают дочерние спаны, позволяющие детально анализировать задержки на уровне СУБД в веб-интерфейсе Jaeger.
+* Инициализирован глобальный `TracerProvider` с OTLP экспортёром.
+* Входящие HTTP и gRPC-запросы обогащаются спанами через middleware/interceptor `Tracing`, поддерживающие распространение контекста по W3C TraceContext.
+* Запросы к PostgreSQL трассируются драйвером `otelpgx`.
 
 ### 3. Сбор метрик (OpenTelemetry Metrics)
 
-* Зарегистрирован `MeterProvider` с бизнес-счётчиками:
-  * `trips_created_total` — инкрементируется при успешном создании поездки (`201 Created`).
-  * `trips_completed_total` — инкрементируется при успешном завершении поездки (`200 OK`).
-* Для передачи метрик в хендлеры применён паттерн функциональных опций (`WithCounter(...)`), что позволило изолировать тесты с использованием no-op провайдеров (`noop.NewMeterProvider`) без побочных эффектов.
+* Зарегистрирован `MeterProvider` с бизнес- и транспортными метриками (HTTP, gRPC, Worker Pool, Push Gateway, Kafka Producer/Consumer/DLQ/Lag).
 
 ### 4. Пробы готовности и жизнеспособности (Liveness & Readiness)
 
 * `/health` возвращает статус `200 OK` при работающем процессе сервера.
-* `/ready` выполняет реальный `Ping(ctx)` к пулу базы данных PostgreSQL (`pgxpool.Pool`). Если база недоступна или пул перегружен, эндпоинт возвращает ошибку `503 Service Unavailable`, предотвращая маршрутизацию трафика на неисправный под.
+* `/ready` выполняет реальный `Ping(ctx)` к пулу базы данных PostgreSQL (`pgxpool.Pool`).
+* gRPC сервер предоставляет `grpc_health_v1` и reflection.
 
 ### 5. Graceful Shutdown
 
-* Сервис слушает системные сигналы завершения `SIGINT` и `SIGTERM`.
-* При получении сигнала инициируется graceful shutdown HTTP-сервера с таймаутом `SHUTDOWN_TIMEOUT` (10 секунд):
-  * Прекращается приём новых входящих соединений.
-  * Дожидается завершение всех активных запросов.
-  * Корректно закрывается пул соединений PostgreSQL (`pool.Close()`).
-  * Сбрасываются буферы телеметрии в Jaeger (`telemetry.Close()`).
+* Сервис слушает `SIGINT` и `SIGTERM` и в рамках `SHUTDOWN_TIMEOUT` останавливает HTTP (`server.Shutdown` с принудительной отменой `BaseContext` по истечении drain-бюджета), закрывает стримы `PositionHub`, вызывает `grpcServer.GracefulStop()`, останавливает сканер и пул воркеров, дорабатывает текущее сообщение и закрывает Kafka consumer, затем закрывает `pgxpool` и сбрасывает телеметрию.
 
 ### 6. Контейнеризация и оркестрация (Docker & Compose)
 
-* Написан оптимизированный multi-stage `Dockerfile`:
-  * **Stage 1 (Builder):** сборка бинарника на базе `golang:1.27-alpine` с флагами оптимизации размера `-ldflags="-s -w"` и отключённым CGO (`CGO_ENABLED=0`).
-  * **Stage 2 (Runtime):** минимальный образ `alpine:3.20` с установленными CA-сертификатами и временными зонами.
-  * Безопасность: запуск от имени непривилегированного пользователя `appuser`. Итоговый вес образа составляет всего **44.7 MB**.
-* Создан `docker-compose.yml`, объединяющий базу данных PostgreSQL (с проверкой `healthcheck`), трассировщик Jaeger и сам сервис `trip-service`.
+* Multi-stage `Dockerfile` + `docker-compose.yml`.
 
 ---
 
@@ -278,32 +350,14 @@ make down
 
 Выбран уровень изоляции **`Read Committed`** (стандартный для PostgreSQL).
 
-* Атомарность создания записи в таблице `trips` и соответствующего события в таблице аудита `trip_status_history` полностью обеспечивается границами транзакции.
-* Защита от конкурентного назначения двух поездок на одного водителя вынесена на уровень СУБД через частичный уникальный индекс. Более строгие уровни изоляции (`Repeatable Read` / `Serializable`) здесь избыточны и привели бы к неоправданным накладным расходам и частым ошибкам сериализации (`could not serialize access`).
-
 ### 2. Менеджер транзакций (TxManager)
 
-* Реализован паттерн контекстного менеджера с методом `Do(ctx, fn)`.
-* Репозиторий получает исполнителя запроса через метод `GetExecutor(ctx)`: если в контексте уже открыта транзакция `pgx.Tx`, запрос выполняется внутри неё; если транзакции нет — напрямую через пул соединений `pgxpool.Pool`. Бизнес-код сценариев абстрагирован от типов драйвера `pgx`.
-* Поддерживается вложенный вызов: если транзакция уже открыта, внутренний вызов `Do` прозрачно переиспользует текущую транзакцию.
-* Реализован безопасный перехват паники через `recover()`: при панике или ошибке транзакция гарантированно откатывается (`Rollback`), после чего паника пробрасывается дальше. Обязательный сценарий отката проверен интеграционным тестом `TestTransaction_RollbackOnFailure`.
+Реализован паттерн контекстного менеджера с методом `Do(ctx, fn)` с поддержкой вложенных транзакций и откатом при ошибках и паниках.
 
 ### 3. Запрет одновременных активных поездок
 
-* В таблице `trips` создан частичный уникальный индекс:
-  ```sql
-  CREATE UNIQUE INDEX trips_driver_active_idx ON trips (driver_id) WHERE (status = 'active');
-  ```
-* При параллельных запросах на создание поездки для одного водителя СУБД атомарно отклоняет второй запрос с кодом ошибки `23505 (unique_violation)`. Репозиторий перехватывает её и преобразует в доменную ошибку `ErrDriverBusy`, отдавая клиенту HTTP-ответ `409 Conflict` (`driver_busy`).
+В таблице `trips` создан частичный уникальный индекс `trips_driver_active_idx` по `(driver_id) WHERE (status = 'active')`.
 
 ### 4. Конкурентное завершение поездки
 
-* Завершение выполняется атомарным SQL-запросом:
-  ```sql
-  UPDATE trips 
-  SET status = 'completed', finished_at = $1, updated_at = $1 
-  WHERE id = $2 AND status = 'active';
-  ```
-* Если поездка уже завершена другим параллельным запросом, условие `WHERE status = 'active'` не срабатывает и `RowsAffected == 0`. В этом случае выполняется дополнительное чтение:
-  * Если запись существует в статусе `completed`, клиенту возвращается `409 Conflict` (`trip_completed`).
-  * Если запись с данным ID отсутствует в базе, возвращается `404 Not Found` (`trip_not_found`).
+Завершение выполняется атомарным SQL-запросом `UPDATE trips SET status = 'completed', ... WHERE id = $2 AND status = 'active'`.
