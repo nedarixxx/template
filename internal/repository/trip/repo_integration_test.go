@@ -8,6 +8,8 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,6 +20,7 @@ import (
 	"github.com/nedarixxx/template/internal/infra/postgres/transaction"
 	"github.com/nedarixxx/template/internal/model"
 	repoTrip "github.com/nedarixxx/template/internal/repository/trip"
+	finishUC "github.com/nedarixxx/template/internal/usecase/trip/finish"
 )
 
 func getTestPool(t *testing.T) *pgxpool.Pool {
@@ -676,5 +679,88 @@ func TestRepository_ProcessedCommands(t *testing.T) {
 	}
 	if insertedAgain {
 		t.Fatalf("expected duplicate MarkCommandProcessed to return inserted=false")
+	}
+}
+
+type countingEventPublisher struct {
+	count atomic.Int32
+}
+
+func (c *countingEventPublisher) PublishTripCompleted(_ context.Context, _ model.Trip) error {
+	c.count.Add(1)
+	return nil
+}
+
+func TestFinishTrip_ConcurrentOnlyOneSucceedsAndPublishesOnce(t *testing.T) {
+	pool := getTestPool(t)
+	defer pool.Close()
+
+	repo := repoTrip.New(pool)
+	txManager := transaction.NewManager(pool)
+	pub := &countingEventPublisher{}
+	uc := finishUC.New(repo, txManager, finishUC.WithEventPublisher(pub))
+
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	tripID := uuid.New()
+
+	tr := model.Trip{
+		ID:         tripID,
+		UserID:     uuid.New(),
+		DriverID:   uuid.New(),
+		StartPoint: model.Coordinates{Latitude: 55.75, Longitude: 37.61},
+		EndPoint:   model.Coordinates{Latitude: 55.76, Longitude: 37.62},
+		Price:      500,
+		Status:     model.StatusActive,
+		StartedAt:  now,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+	}
+	defer func() {
+		_, _ = pool.Exec(ctx, "DELETE FROM trip_status_history WHERE trip_id = $1", tripID)
+		_, _ = pool.Exec(ctx, "DELETE FROM trips WHERE id = $1", tripID)
+	}()
+
+	if err := repo.Save(ctx, tr); err != nil {
+		t.Fatalf("failed to save trip: %v", err)
+	}
+
+	const workers = 5
+	startCh := make(chan struct{})
+	var (
+		wg        sync.WaitGroup
+		succeeded atomic.Int32
+		conflicts atomic.Int32
+		otherErrs atomic.Int32
+	)
+
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			_, err := uc.Execute(ctx, tripID)
+			switch {
+			case err == nil:
+				succeeded.Add(1)
+			case errors.Is(err, domaintrip.ErrTripCompleted):
+				conflicts.Add(1)
+			default:
+				otherErrs.Add(1)
+			}
+		}()
+	}
+
+	close(startCh)
+	wg.Wait()
+
+	if succeeded.Load() != 1 {
+		t.Fatalf("expected exactly 1 successful finish, got %d (conflicts=%d, other=%d)", succeeded.Load(), conflicts.Load(), otherErrs.Load())
+	}
+	if conflicts.Load() != workers-1 {
+		t.Fatalf("expected %d ErrTripCompleted responses, got %d", workers-1, conflicts.Load())
+	}
+	if pub.count.Load() != 1 {
+		t.Fatalf("expected exactly 1 published TripCompletedEvent, got %d", pub.count.Load())
 	}
 }

@@ -53,6 +53,12 @@ func WithEventsPublishedCounter(c metric.Int64Counter) ProducerOption {
 	}
 }
 
+func WithPublishDurationHistogram(h metric.Float64Histogram) ProducerOption {
+	return func(p *TripEventProducer) {
+		p.publishDuration = h
+	}
+}
+
 func WithPublishTimeout(d time.Duration) ProducerOption {
 	return func(p *TripEventProducer) {
 		if d > 0 {
@@ -68,19 +74,26 @@ type TripEventProducer struct {
 	tracer          trace.Tracer
 	logger          *slog.Logger
 	eventsPublished metric.Int64Counter
+	publishDuration metric.Float64Histogram
 	publishTimeout  time.Duration
 }
 
 func NewTripEventProducer(brokers []string, topic string, opts ...ProducerOption) (*TripEventProducer, error) {
+	p := NewTripEventProducerWithWriter(nil, topic, opts...)
+
 	cl, err := kgo.NewClient(
 		kgo.SeedBrokers(brokers...),
 		kgo.RequiredAcks(kgo.AllISRAcks()),
+		kgo.AllowIdempotentProduceCancellation(),
+		kgo.RecordDeliveryTimeout(p.publishTimeout),
+		kgo.ProduceRequestTimeout(p.publishTimeout),
+		kgo.RequestTimeoutOverhead(p.publishTimeout),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("create kafka producer: %w", err)
 	}
 
-	p := NewTripEventProducerWithWriter(cl, topic, opts...)
+	p.client = cl
 	p.ownClient = cl
 	return p, nil
 }
@@ -144,6 +157,20 @@ func BuildTripCompletedRecord(ctx context.Context, topic string, trip model.Trip
 	}, nil
 }
 
+func produceBounded(ctx context.Context, writer RecordWriter, rec *kgo.Record) error {
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- writer.ProduceSync(ctx, rec).FirstErr()
+	}()
+
+	select {
+	case err := <-errCh:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func (p *TripEventProducer) PublishTripCompleted(ctx context.Context, trip model.Trip) error {
 	spanCtx, span := p.tracer.Start(ctx, "publish",
 		trace.WithSpanKind(trace.SpanKindProducer),
@@ -160,7 +187,23 @@ func (p *TripEventProducer) PublishTripCompleted(ctx context.Context, trip model
 	pubCtx, cancel := context.WithTimeout(spanCtx, p.publishTimeout)
 	defer cancel()
 
-	if err := p.client.ProduceSync(pubCtx, rec).FirstErr(); err != nil {
+	start := time.Now()
+	err = produceBounded(pubCtx, p.client, rec)
+	durationSec := time.Since(start).Seconds()
+
+	if p.publishDuration != nil {
+		result := "success"
+		if err != nil {
+			result = "error"
+		}
+		p.publishDuration.Record(spanCtx, durationSec, metric.WithAttributes(
+			attribute.String("messaging.destination.name", p.topic),
+			attribute.String("topic", p.topic),
+			attribute.String("result", result),
+		))
+	}
+
+	if err != nil {
 		p.recordPublishError(spanCtx, span, trip.ID, err)
 		return err
 	}

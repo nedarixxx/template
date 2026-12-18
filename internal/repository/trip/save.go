@@ -50,12 +50,17 @@ func (r *Repository) Save(ctx context.Context, trip model.Trip) error {
 func (r *Repository) Update(ctx context.Context, trip model.Trip) error {
 	exec := r.getExecutor(ctx)
 
-	query, args, err := psql.Update("trips").
+	builder := psql.Update("trips").
 		Set("status", string(trip.Status)).
 		Set("finished_at", trip.FinishedAt).
 		Set("updated_at", trip.UpdatedAt).
-		Where(sq.Eq{"id": trip.ID}).
-		ToSql()
+		Where(sq.Eq{"id": trip.ID})
+
+	if trip.Status == model.StatusCompleted {
+		builder = builder.Where(sq.Eq{colStatus: string(model.StatusActive)})
+	}
+
+	query, args, err := builder.ToSql()
 	if err != nil {
 		return fmt.Errorf("build update trip query: %w", err)
 	}
@@ -66,7 +71,17 @@ func (r *Repository) Update(ctx context.Context, trip model.Trip) error {
 	}
 
 	if tag.RowsAffected() == 0 {
-		return domaintrip.ErrTripNotFound
+		existing, err := r.GetByID(ctx, trip.ID)
+		if err != nil {
+			if errors.Is(err, domaintrip.ErrTripNotFound) {
+				return domaintrip.ErrTripNotFound
+			}
+			return fmt.Errorf("check trip after update: %w", err)
+		}
+		if existing.Status != model.StatusActive {
+			return domaintrip.ErrTripCompleted
+		}
+		return fmt.Errorf("update trip %s affected 0 rows", trip.ID)
 	}
 
 	return nil
@@ -136,10 +151,17 @@ func (r *Repository) UpdateLastPositionAt(ctx context.Context, tripID uuid.UUID,
 	}
 
 	if tag.RowsAffected() == 0 {
-		if _, err := r.GetByID(ctx, tripID); err != nil {
-			return domaintrip.ErrTripNotFound
+		existing, err := r.GetByID(ctx, tripID)
+		if err != nil {
+			if errors.Is(err, domaintrip.ErrTripNotFound) {
+				return domaintrip.ErrTripNotFound
+			}
+			return fmt.Errorf("check trip after position update: %w", err)
 		}
-		return domaintrip.ErrTripCompleted
+		if existing.Status != model.StatusActive {
+			return domaintrip.ErrTripCompleted
+		}
+		return fmt.Errorf("update last position for trip %s affected 0 rows", tripID)
 	}
 
 	return nil

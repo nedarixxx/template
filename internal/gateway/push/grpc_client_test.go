@@ -114,6 +114,10 @@ func TestGRPCClient_RequestPosition_DistinguishesErrorCodesInMetricsAndLogs(t *t
 	if err != nil {
 		t.Fatalf("failed to create counter: %v", err)
 	}
+	durationHist, err := mp.Meter("test").Float64Histogram("rpc.client.duration")
+	if err != nil {
+		t.Fatalf("failed to create histogram: %v", err)
+	}
 
 	var logBuf strings.Builder
 	logger := slog.New(slog.NewJSONHandler(io.MultiWriter(&logBuf), nil))
@@ -125,6 +129,7 @@ func TestGRPCClient_RequestPosition_DistinguishesErrorCodesInMetricsAndLogs(t *t
 		80*time.Millisecond,
 		push.WithGRPCLogger(logger),
 		push.WithGRPCRequestsCounter(counter),
+		push.WithGRPCDurationHistogram(durationHist),
 	)
 
 	cases := []struct {
@@ -183,16 +188,33 @@ func TestGRPCClient_RequestPosition_DistinguishesErrorCodesInMetricsAndLogs(t *t
 	}
 
 	seenCodes := make(map[string]bool)
+	seenDurationCodes := make(map[string]bool)
 	for _, sm := range rm.ScopeMetrics {
 		for _, m := range sm.Metrics {
-			if m.Name != "tripgo.push.requests" {
-				continue
-			}
-			sum := m.Data.(metricdata.Sum[int64])
-			for _, dp := range sum.DataPoints {
-				for _, attr := range dp.Attributes.ToSlice() {
-					if string(attr.Key) == "grpc_code" {
-						seenCodes[attr.Value.AsString()] = true
+			switch m.Name {
+			case "tripgo.push.requests":
+				sum := m.Data.(metricdata.Sum[int64])
+				for _, dp := range sum.DataPoints {
+					for _, attr := range dp.Attributes.ToSlice() {
+						if string(attr.Key) == "grpc_code" {
+							seenCodes[attr.Value.AsString()] = true
+						}
+					}
+				}
+			case "rpc.client.duration":
+				hist := m.Data.(metricdata.Histogram[float64])
+				for _, dp := range hist.DataPoints {
+					var method, code string
+					for _, attr := range dp.Attributes.ToSlice() {
+						if string(attr.Key) == "rpc.method" {
+							method = attr.Value.AsString()
+						}
+						if string(attr.Key) == "rpc.grpc.status_code" {
+							code = attr.Value.AsString()
+						}
+					}
+					if method == "SendPush" && code != "" {
+						seenDurationCodes[code] = true
 					}
 				}
 			}
@@ -202,6 +224,9 @@ func TestGRPCClient_RequestPosition_DistinguishesErrorCodesInMetricsAndLogs(t *t
 	for _, codeName := range []string{"Unavailable", "ResourceExhausted", "DeadlineExceeded"} {
 		if !seenCodes[codeName] {
 			t.Fatalf("expected metric grpc_code=%s to be recorded, got %+v", codeName, seenCodes)
+		}
+		if !seenDurationCodes[codeName] {
+			t.Fatalf("expected rpc.client.duration with rpc.grpc.status_code=%s, got %+v", codeName, seenDurationCodes)
 		}
 	}
 }

@@ -41,10 +41,12 @@ type Telemetry struct {
 	PositionRequestsCounter   metric.Int64Counter
 	PositionRequestsDuration  metric.Float64Histogram
 	PushRequestsCounter       metric.Int64Counter
+	RPCClientDuration         metric.Float64Histogram
 
-	EventsPublishedCounter  metric.Int64Counter
-	CommandsConsumedCounter metric.Int64Counter
-	CommandsDLQCounter      metric.Int64Counter
+	EventsPublishedCounter   metric.Int64Counter
+	MessagingPublishDuration metric.Float64Histogram
+	CommandsConsumedCounter  metric.Int64Counter
+	CommandsDLQCounter       metric.Int64Counter
 }
 
 func Init(ctx context.Context, serviceName string) (*Telemetry, func(context.Context) error, error) {
@@ -201,9 +203,19 @@ func Init(ctx context.Context, serviceName string) (*Telemetry, func(context.Con
 		metric.WithUnit("{requests}"),
 	)
 
+	rpcClientDuration, _ := meter.Float64Histogram("rpc.client.duration",
+		metric.WithDescription("Duration of outgoing gRPC calls in seconds"),
+		metric.WithUnit("s"),
+	)
+
 	eventsPublished, _ := meter.Int64Counter("tripgo.events.published",
 		metric.WithDescription("Total number of published domain events"),
 		metric.WithUnit("{events}"),
+	)
+
+	messagingPublishDuration, _ := meter.Float64Histogram("messaging.publish.duration",
+		metric.WithDescription("Duration of message publishing to Kafka in seconds"),
+		metric.WithUnit("s"),
 	)
 
 	commandsConsumed, _ := meter.Int64Counter("tripgo.commands.consumed",
@@ -236,7 +248,9 @@ func Init(ctx context.Context, serviceName string) (*Telemetry, func(context.Con
 		PositionRequestsCounter:   posRequests,
 		PositionRequestsDuration:  posReqDuration,
 		PushRequestsCounter:       pushRequests,
+		RPCClientDuration:         rpcClientDuration,
 		EventsPublishedCounter:    eventsPublished,
+		MessagingPublishDuration:  messagingPublishDuration,
 		CommandsConsumedCounter:   commandsConsumed,
 		CommandsDLQCounter:        commandsDLQ,
 	}, shutdown, nil

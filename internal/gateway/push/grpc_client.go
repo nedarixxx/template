@@ -35,13 +35,20 @@ func WithGRPCRequestsCounter(counter metric.Int64Counter) GRPCOption {
 	}
 }
 
+func WithGRPCDurationHistogram(hist metric.Float64Histogram) GRPCOption {
+	return func(c *GRPCClient) {
+		c.durationHistogram = hist
+	}
+}
+
 type GRPCClient struct {
-	conn            *grpc.ClientConn
-	client          pushv1.PushServiceClient
-	timeout         time.Duration
-	tracer          trace.Tracer
-	logger          *slog.Logger
-	requestsCounter metric.Int64Counter
+	conn              *grpc.ClientConn
+	client            pushv1.PushServiceClient
+	timeout           time.Duration
+	tracer            trace.Tracer
+	logger            *slog.Logger
+	requestsCounter   metric.Int64Counter
+	durationHistogram metric.Float64Histogram
 }
 
 func NewGRPCClient(target string, timeout time.Duration, opts ...GRPCOption) (*GRPCClient, error) {
@@ -116,13 +123,24 @@ func (c *GRPCClient) RequestPosition(ctx context.Context, driverID, tripID uuid.
 		},
 	}
 
+	start := time.Now()
 	_, err := c.client.SendPush(callCtx, req)
+	durationSec := time.Since(start).Seconds()
 	grpcCode := codes.OK
 	if err != nil {
 		grpcCode = status.Code(err)
 	}
 
 	span.SetAttributes(attribute.String("rpc.grpc.status_code", grpcCode.String()))
+
+	if c.durationHistogram != nil {
+		c.durationHistogram.Record(ctx, durationSec, metric.WithAttributes(
+			attribute.String("rpc.system", "grpc"),
+			attribute.String("rpc.service", "tripgo.push.v1.PushService"),
+			attribute.String("rpc.method", "SendPush"),
+			attribute.String("rpc.grpc.status_code", grpcCode.String()),
+		))
+	}
 
 	if err != nil {
 		span.RecordError(err)

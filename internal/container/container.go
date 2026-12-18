@@ -52,6 +52,66 @@ type Container struct {
 	closePush        func() error
 }
 
+func initPushGateway(cfg *config.Config, tel *telemetry.Telemetry, logger *slog.Logger) (pushClient, func() error, error) {
+	if cfg.PushTransport == "http" {
+		return pushGateway.NewClient(cfg.PushHTTPURL, cfg.PushRequestTimeout), nil, nil
+	}
+
+	grpcPushOpts := []pushGateway.GRPCOption{pushGateway.WithGRPCLogger(logger)}
+	if tel != nil {
+		if tel.PushRequestsCounter != nil {
+			grpcPushOpts = append(grpcPushOpts, pushGateway.WithGRPCRequestsCounter(tel.PushRequestsCounter))
+		}
+		if tel.RPCClientDuration != nil {
+			grpcPushOpts = append(grpcPushOpts, pushGateway.WithGRPCDurationHistogram(tel.RPCClientDuration))
+		}
+	}
+
+	grpcPushClient, err := pushGateway.NewGRPCClient(cfg.PushGRPCAddr, cfg.PushRequestTimeout, grpcPushOpts...)
+	if err != nil {
+		return nil, nil, fmt.Errorf("init push grpc client: %w", err)
+	}
+	return grpcPushClient, grpcPushClient.Close, nil
+}
+
+func initEventProducer(cfg *config.Config, tel *telemetry.Telemetry, logger *slog.Logger) (*kafka.TripEventProducer, error) {
+	producerOpts := []kafka.ProducerOption{kafka.WithProducerLogger(logger)}
+	if tel != nil {
+		if tel.EventsPublishedCounter != nil {
+			producerOpts = append(producerOpts, kafka.WithEventsPublishedCounter(tel.EventsPublishedCounter))
+		}
+		if tel.MessagingPublishDuration != nil {
+			producerOpts = append(producerOpts, kafka.WithPublishDurationHistogram(tel.MessagingPublishDuration))
+		}
+	}
+	return kafka.NewTripEventProducer(cfg.BrokerBrokers, cfg.TripEventsTopic, producerOpts...)
+}
+
+func initCommandsConsumer(cfg *config.Config, tel *telemetry.Telemetry, logger *slog.Logger, handler kafka.MessageHandler) (*kafka.Consumer, error) {
+	consumerOpts := []kafka.ConsumerOption{kafka.WithConsumerLogger(logger)}
+	if tel != nil {
+		if tel.CommandsConsumedCounter != nil {
+			consumerOpts = append(consumerOpts, kafka.WithCommandsConsumedCounter(tel.CommandsConsumedCounter))
+		}
+		if tel.CommandsDLQCounter != nil {
+			consumerOpts = append(consumerOpts, kafka.WithDLQMetrics(tel.CommandsDLQCounter))
+		}
+		if tel.MessagingPublishDuration != nil {
+			consumerOpts = append(consumerOpts, kafka.WithDLQPublishDurationHistogram(tel.MessagingPublishDuration))
+		}
+	}
+	return kafka.NewConsumer(
+		kafka.ConsumerConfig{
+			Brokers:  cfg.BrokerBrokers,
+			Topic:    cfg.TripCommandsTopic,
+			DLQTopic: cfg.TripCommandsDLQTopic,
+			Group:    cfg.ConsumerGroup,
+		},
+		handler,
+		consumerOpts...,
+	)
+}
+
 func New(ctx context.Context, cfg *config.Config, tel *telemetry.Telemetry, logger *slog.Logger) (*Container, error) {
 	// 1 Инфраструктура БД
 	db, err := postgres.New(ctx, cfg)
@@ -64,25 +124,10 @@ func New(ctx context.Context, cfg *config.Config, tel *telemetry.Telemetry, logg
 	repo := tripRepo.New(db.Pool)
 
 	// Фоновый пул и гейтвей
-	var (
-		pushGW    pushClient
-		closePush func() error
-	)
-	if cfg.PushTransport == "http" {
-		pushGW = pushGateway.NewClient(cfg.PushHTTPURL, cfg.PushRequestTimeout)
-	} else {
-		var grpcPushOpts []pushGateway.GRPCOption
-		grpcPushOpts = append(grpcPushOpts, pushGateway.WithGRPCLogger(logger))
-		if tel != nil && tel.PushRequestsCounter != nil {
-			grpcPushOpts = append(grpcPushOpts, pushGateway.WithGRPCRequestsCounter(tel.PushRequestsCounter))
-		}
-		grpcPushClient, err := pushGateway.NewGRPCClient(cfg.PushGRPCAddr, cfg.PushRequestTimeout, grpcPushOpts...)
-		if err != nil {
-			db.Close()
-			return nil, fmt.Errorf("init push grpc client: %w", err)
-		}
-		pushGW = grpcPushClient
-		closePush = grpcPushClient.Close
+	pushGW, closePush, err := initPushGateway(cfg, tel, logger)
+	if err != nil {
+		db.Close()
+		return nil, err
 	}
 
 	var poolMetrics positions.PoolMetrics
@@ -118,12 +163,7 @@ func New(ctx context.Context, cfg *config.Config, tel *telemetry.Telemetry, logg
 		}
 	}
 
-	var producerOpts []kafka.ProducerOption
-	producerOpts = append(producerOpts, kafka.WithProducerLogger(logger))
-	if tel != nil && tel.EventsPublishedCounter != nil {
-		producerOpts = append(producerOpts, kafka.WithEventsPublishedCounter(tel.EventsPublishedCounter))
-	}
-	eventProducer, err := kafka.NewTripEventProducer(cfg.BrokerBrokers, cfg.TripEventsTopic, producerOpts...)
+	eventProducer, err := initEventProducer(cfg, tel, logger)
 	if err != nil {
 		if closePush != nil {
 			_ = closePush()
@@ -132,7 +172,7 @@ func New(ctx context.Context, cfg *config.Config, tel *telemetry.Telemetry, logg
 		return nil, fmt.Errorf("init kafka producer: %w", err)
 	}
 
-	positionHub := positionstream.NewHub(16)
+	positionHub := positionstream.NewHub(64)
 
 	// 3 Сценарии (Use Cases)
 	ucCreate := createUC.New(repo, txManager)
@@ -157,26 +197,7 @@ func New(ctx context.Context, cfg *config.Config, tel *telemetry.Telemetry, logg
 	}
 	cmdHandler := tripcommands.New(repo, txManager, ucCreate, cmdOpts...)
 
-	var consumerOpts []kafka.ConsumerOption
-	consumerOpts = append(consumerOpts, kafka.WithConsumerLogger(logger))
-	if tel != nil {
-		if tel.CommandsConsumedCounter != nil {
-			consumerOpts = append(consumerOpts, kafka.WithCommandsConsumedCounter(tel.CommandsConsumedCounter))
-		}
-		if tel.CommandsDLQCounter != nil {
-			consumerOpts = append(consumerOpts, kafka.WithDLQMetrics(tel.CommandsDLQCounter))
-		}
-	}
-	cmdConsumer, err := kafka.NewConsumer(
-		kafka.ConsumerConfig{
-			Brokers:  cfg.BrokerBrokers,
-			Topic:    cfg.TripCommandsTopic,
-			DLQTopic: cfg.TripCommandsDLQTopic,
-			Group:    cfg.ConsumerGroup,
-		},
-		cmdHandler.Handle,
-		consumerOpts...,
-	)
+	cmdConsumer, err := initCommandsConsumer(cfg, tel, logger, cmdHandler.Handle)
 	if err != nil {
 		positionHub.CloseAll()
 		eventProducer.Close()

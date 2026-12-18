@@ -14,7 +14,7 @@ import (
 	"go.opentelemetry.io/otel/metric"
 )
 
-const defaultDLQTimeout = 5 * time.Second
+const defaultDLQTimeout = 3 * time.Second
 
 type DLQOption func(*DLQProducer)
 
@@ -30,12 +30,27 @@ func WithDLQCounter(c metric.Int64Counter) DLQOption {
 	}
 }
 
+func WithDLQPublishDuration(h metric.Float64Histogram) DLQOption {
+	return func(d *DLQProducer) {
+		d.publishDuration = h
+	}
+}
+
+func WithDLQTimeout(timeout time.Duration) DLQOption {
+	return func(d *DLQProducer) {
+		if timeout > 0 {
+			d.timeout = timeout
+		}
+	}
+}
+
 type DLQProducer struct {
-	writer     RecordWriter
-	dlqTopic   string
-	logger     *slog.Logger
-	dlqCounter metric.Int64Counter
-	timeout    time.Duration
+	writer          RecordWriter
+	dlqTopic        string
+	logger          *slog.Logger
+	dlqCounter      metric.Int64Counter
+	publishDuration metric.Float64Histogram
+	timeout         time.Duration
 }
 
 func NewDLQProducer(writer RecordWriter, dlqTopic string, opts ...DLQOption) *DLQProducer {
@@ -86,14 +101,32 @@ func (d *DLQProducer) SendToDLQ(ctx context.Context, orig *kgo.Record, reason st
 	if reason == "" {
 		reason = "processing_error"
 	}
-	dlqRec := BuildDLQRecord(ctx, d.dlqTopic, orig, reason, procErr, time.Now().UTC())
 
-	pubCtx, cancel := context.WithTimeout(ctx, d.timeout)
+	baseCtx := context.WithoutCancel(ctx)
+	dlqRec := BuildDLQRecord(baseCtx, d.dlqTopic, orig, reason, procErr, time.Now().UTC())
+
+	pubCtx, cancel := context.WithTimeout(baseCtx, d.timeout)
 	defer cancel()
 
-	if err := d.writer.ProduceSync(pubCtx, dlqRec).FirstErr(); err != nil {
+	start := time.Now()
+	err := produceBounded(pubCtx, d.writer, dlqRec)
+	durationSec := time.Since(start).Seconds()
+
+	if d.publishDuration != nil {
+		result := "success"
+		if err != nil {
+			result = "error"
+		}
+		d.publishDuration.Record(baseCtx, durationSec, metric.WithAttributes(
+			attribute.String("messaging.destination.name", d.dlqTopic),
+			attribute.String("topic", d.dlqTopic),
+			attribute.String("result", result),
+		))
+	}
+
+	if err != nil {
 		if d.logger != nil {
-			d.logger.ErrorContext(ctx, "failed to send message to DLQ",
+			d.logger.ErrorContext(baseCtx, "failed to send message to DLQ",
 				slog.String("dlq_topic", d.dlqTopic),
 				slog.String("original_topic", orig.Topic),
 				slog.Int("partition", int(orig.Partition)),
@@ -105,11 +138,11 @@ func (d *DLQProducer) SendToDLQ(ctx context.Context, orig *kgo.Record, reason st
 	}
 
 	if d.dlqCounter != nil {
-		d.dlqCounter.Add(ctx, 1, metric.WithAttributes(attribute.String("reason", reason)))
+		d.dlqCounter.Add(baseCtx, 1, metric.WithAttributes(attribute.String("reason", reason)))
 	}
 
 	if d.logger != nil {
-		d.logger.ErrorContext(ctx, "message sent to DLQ",
+		d.logger.ErrorContext(baseCtx, "message sent to DLQ",
 			slog.String("dlq_topic", d.dlqTopic),
 			slog.String("reason", reason),
 			slog.String("original_topic", orig.Topic),

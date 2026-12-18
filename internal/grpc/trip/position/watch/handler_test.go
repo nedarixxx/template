@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -170,6 +171,7 @@ func TestWatchTripPositions_SlowClientEvictedWithoutBlockingFast(t *testing.T) {
 		sending: make(chan struct{}, 1),
 		release: make(chan struct{}),
 	}
+	defer close(slowStream.release)
 	slowErrCh := make(chan error, 1)
 	go func() {
 		slowErrCh <- slowHandler.Handle(&tripv1.WatchTripPositionsRequest{TripId: tripID.String()}, slowStream)
@@ -194,10 +196,152 @@ func TestWatchTripPositions_SlowClientEvictedWithoutBlockingFast(t *testing.T) {
 		t.Fatalf("fast stream expected 3, got %v (err=%v)", got, recvErr)
 	}
 
-	close(slowStream.release)
-	slowErr := <-slowErrCh
-	if status.Code(slowErr) != codes.ResourceExhausted {
-		t.Fatalf("expected slow stream ResourceExhausted, got %v", slowErr)
+	select {
+	case slowErr := <-slowErrCh:
+		if status.Code(slowErr) != codes.ResourceExhausted {
+			t.Fatalf("expected slow stream ResourceExhausted, got %v", slowErr)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("expected slow handler to terminate while Send is still blocked")
+	}
+}
+
+type trackingStreamServer struct {
+	tripv1.UnimplementedTripServiceServer
+	watchHandler *grpcwatch.Handler
+	doneCh       chan error
+}
+
+func (s *trackingStreamServer) WatchTripPositions(
+	req *tripv1.WatchTripPositionsRequest,
+	stream grpc.ServerStreamingServer[tripv1.Position],
+) error {
+	err := s.watchHandler.Handle(req, stream)
+	s.doneCh <- err
+	return err
+}
+
+func TestWatchTripPositions_SlowTCPClientTerminatesRPCWithoutReading(t *testing.T) {
+	tripID := uuid.New()
+	hub := positionstream.NewHub(64)
+	defer hub.CloseAll()
+
+	uc := &stubGetTripUC{
+		fn: func(_ context.Context, id uuid.UUID) (model.Trip, error) {
+			return model.Trip{ID: id, Status: model.StatusActive}, nil
+		},
+	}
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen failed: %v", err)
+	}
+
+	srv := grpc.NewServer(grpc.InitialWindowSize(65535), grpc.InitialConnWindowSize(65535))
+	doneCh := make(chan error, 2)
+	tripv1.RegisterTripServiceServer(srv, &trackingStreamServer{
+		watchHandler: grpcwatch.New(uc, hub),
+		doneCh:       doneCh,
+	})
+
+	go func() {
+		_ = srv.Serve(lis)
+	}()
+
+	dial := func() (*grpc.ClientConn, tripv1.TripServiceClient) {
+		conn, dialErr := grpc.NewClient(
+			lis.Addr().String(),
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithInitialWindowSize(65535),
+			grpc.WithInitialConnWindowSize(65535),
+		)
+		if dialErr != nil {
+			t.Fatalf("dial failed: %v", dialErr)
+		}
+		return conn, tripv1.NewTripServiceClient(conn)
+	}
+
+	fastConn, fastClient := dial()
+	slowConn, slowClient := dial()
+	t.Cleanup(func() {
+		_ = fastConn.Close()
+		_ = slowConn.Close()
+		srv.Stop()
+		_ = lis.Close()
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	fastStream, err := fastClient.WatchTripPositions(ctx, &tripv1.WatchTripPositionsRequest{TripId: tripID.String()})
+	if err != nil {
+		t.Fatalf("fast watch failed: %v", err)
+	}
+	slowStream, err := slowClient.WatchTripPositions(ctx, &tripv1.WatchTripPositionsRequest{TripId: tripID.String()})
+	if err != nil {
+		t.Fatalf("slow watch failed: %v", err)
+	}
+	_ = slowStream
+
+	time.Sleep(50 * time.Millisecond)
+
+	const total = 2100
+	var fastReceived atomic.Int64
+	fastDone := make(chan error, 1)
+	go func() {
+		for i := int64(1); i <= total; i++ {
+			pos, recvErr := fastStream.Recv()
+			if recvErr != nil {
+				fastDone <- recvErr
+				return
+			}
+			if pos.Id != i {
+				fastDone <- errors.New("out of order position")
+				return
+			}
+			fastReceived.Store(i)
+		}
+		fastDone <- nil
+	}()
+
+	for i := int64(1); i <= total; i++ {
+		for i-fastReceived.Load() > 32 {
+			time.Sleep(time.Millisecond)
+		}
+		hub.Publish(model.TripPosition{
+			ID:          i,
+			TripID:      tripID,
+			Coordinates: model.Coordinates{Latitude: 55.75, Longitude: 37.61},
+			RecordedAt:  time.Now().UTC(),
+		})
+	}
+
+	if err := <-fastDone; err != nil {
+		t.Fatalf("fast client failed: %v", err)
+	}
+
+	select {
+	case slowRPCErr := <-doneCh:
+		if status.Code(slowRPCErr) != codes.ResourceExhausted {
+			t.Fatalf("expected slow RPC handler to exit with ResourceExhausted without client reading, got %v", slowRPCErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("slow client RPC remained open while client was not reading")
+	}
+
+	hub.CloseTrip(tripID)
+
+	if _, err := fastStream.Recv(); !errors.Is(err, io.EOF) {
+		t.Fatalf("expected fast stream EOF after finish, got %v", err)
+	}
+
+	select {
+	case fastRPCErr := <-doneCh:
+		if fastRPCErr != nil {
+			t.Fatalf("expected fast RPC handler nil error on finish, got %v", fastRPCErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("fast RPC handler did not exit")
 	}
 }
 

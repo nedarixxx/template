@@ -113,6 +113,75 @@ func TestTripEventProducer_PublishTripCompleted(t *testing.T) {
 	}
 }
 
+type blockingWriter struct {
+	release chan struct{}
+}
+
+func (b *blockingWriter) ProduceSync(_ context.Context, rs ...*kgo.Record) kgo.ProduceResults {
+	<-b.release
+	results := make(kgo.ProduceResults, 0, len(rs))
+	for _, r := range rs {
+		results = append(results, kgo.ProduceResult{Record: r})
+	}
+	return results
+}
+
+func TestTripEventProducer_TimeoutBoundsHungBrokerAndRecordsDuration(t *testing.T) {
+	reader := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	defer func() { _ = mp.Shutdown(context.Background()) }()
+
+	counter, _ := mp.Meter("test").Int64Counter("tripgo.events.published")
+	durationHist, _ := mp.Meter("test").Float64Histogram("messaging.publish.duration")
+
+	release := make(chan struct{})
+	defer close(release)
+
+	prod := kafka.NewTripEventProducerWithWriter(
+		&blockingWriter{release: release},
+		"trip.events.v1",
+		kafka.WithEventsPublishedCounter(counter),
+		kafka.WithPublishDurationHistogram(durationHist),
+		kafka.WithPublishTimeout(80*time.Millisecond),
+	)
+
+	start := time.Now()
+	err := prod.PublishTripCompleted(context.Background(), model.Trip{ID: uuid.New(), StartedAt: time.Now().UTC()})
+	elapsed := time.Since(start)
+
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+	}
+	if elapsed > 400*time.Millisecond {
+		t.Fatalf("expected publish to time out promptly around 80ms, took %v", elapsed)
+	}
+
+	var rm metricdata.ResourceMetrics
+	if err := reader.Collect(context.Background(), &rm); err != nil {
+		t.Fatalf("collect failed: %v", err)
+	}
+
+	var sawDuration bool
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			if m.Name != "messaging.publish.duration" {
+				continue
+			}
+			hist := m.Data.(metricdata.Histogram[float64])
+			for _, dp := range hist.DataPoints {
+				for _, attr := range dp.Attributes.ToSlice() {
+					if string(attr.Key) == "messaging.destination.name" && attr.Value.AsString() == "trip.events.v1" && dp.Count == 1 {
+						sawDuration = true
+					}
+				}
+			}
+		}
+	}
+	if !sawDuration {
+		t.Fatalf("expected messaging.publish.duration recorded for trip.events.v1")
+	}
+}
+
 func TestTripEventProducer_PublishErrorRecordedInMetricAndLog(t *testing.T) {
 	reader := sdkmetric.NewManualReader()
 	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))

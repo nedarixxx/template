@@ -99,3 +99,65 @@ func TestDLQProducer_SendToDLQ_SetsAllRequiredHeaders(t *testing.T) {
 		t.Fatalf("expected tripgo.commands.dlq metric")
 	}
 }
+
+type ctxCheckingWriter struct {
+	sawCtxErr error
+	records   []*kgo.Record
+}
+
+func (w *ctxCheckingWriter) ProduceSync(ctx context.Context, rs ...*kgo.Record) kgo.ProduceResults {
+	w.sawCtxErr = ctx.Err()
+	w.records = append(w.records, rs...)
+	res := make(kgo.ProduceResults, 0, len(rs))
+	for _, r := range rs {
+		res = append(res, kgo.ProduceResult{Record: r})
+	}
+	return res
+}
+
+func TestDLQProducer_SucceedsWithExpiredCallerContextAndRecordsDuration(t *testing.T) {
+	reader := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	defer func() { _ = mp.Shutdown(context.Background()) }()
+	durationHist, _ := mp.Meter("test").Float64Histogram("messaging.publish.duration")
+
+	writer := &ctxCheckingWriter{}
+	dlq := kafka.NewDLQProducer(
+		writer,
+		"trip.commands.v1.dlq",
+		kafka.WithDLQPublishDuration(durationHist),
+	)
+
+	expiredCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	orig := &kgo.Record{
+		Topic:     testCommandsTopic,
+		Partition: 0,
+		Offset:    17,
+		Value:     []byte("timed-out-msg"),
+	}
+
+	if err := dlq.SendToDLQ(expiredCtx, orig, "processing_error", context.DeadlineExceeded); err != nil {
+		t.Fatalf("expected DLQ send to succeed despite expired caller context, got %v", err)
+	}
+	if writer.sawCtxErr != nil {
+		t.Fatalf("expected fresh non-expired context for DLQ produce, got %v", writer.sawCtxErr)
+	}
+
+	var rm metricdata.ResourceMetrics
+	if err := reader.Collect(context.Background(), &rm); err != nil {
+		t.Fatalf("collect failed: %v", err)
+	}
+	var sawDuration bool
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			if m.Name == "messaging.publish.duration" {
+				sawDuration = true
+			}
+		}
+	}
+	if !sawDuration {
+		t.Fatalf("expected messaging.publish.duration metric for DLQ topic")
+	}
+}
